@@ -15,10 +15,23 @@ import (
 	addonv1 "github.com/adrianliechti/donkey/pkg/addons/v1"
 )
 
+// ProxyBindings is the read access used by the AI and HTTP service proxies.
+type ProxyBindings interface {
+	// AIProxyTokens returns the running development machines’ model credentials.
+	AIProxyTokens(ctx context.Context) ([]string, error)
+	// ServiceProxyAccess resolves a runtime IP to its space and checks that
+	// space's canonical binding for the configured HTTP offering.
+	ServiceProxyAccess(ctx context.Context, sourceIP, offering string) (bool, error)
+	// ServiceProxySpaceAccess checks the grant for a console request whose
+	// space was authenticated by the control plane.
+	ServiceProxySpaceAccess(ctx context.Context, space, offering string) (bool, error)
+}
+
 // Provider is one runtime. Every method takes donkey's names, never the
 // runtime's own. Methods that change shared state are serialized per app by
 // the caller. Providers serialize mutations of services shared by those apps.
 type Provider interface {
+	ProxyBindings
 	// Concurrent first sign-ins return the configuration that won initialization.
 	PlatformConfig(ctx context.Context) (config.PlatformConfig, error)
 	InitPlatformConfig(ctx context.Context, initial config.PlatformConfig) (config.PlatformConfig, error)
@@ -124,14 +137,6 @@ type Provider interface {
 	// ListServices lists the bindings an owner holds. addons.AllOwners includes
 	// the entire space inventory, including plugin instances awaiting a binding.
 	ListServices(ctx context.Context, space, owner string) ([]ServiceBindingInfo, error)
-	// AIProxyTokens returns the running development machines’ model credentials.
-	AIProxyTokens(ctx context.Context) ([]string, error)
-	// ServiceProxyAccess resolves a runtime IP to its space and checks that
-	// space's canonical binding for the configured HTTP offering.
-	ServiceProxyAccess(ctx context.Context, sourceIP, offering string) (bool, error)
-	// ServiceProxySpaceAccess checks the current grant for a console request
-	// whose space was authenticated by the control plane.
-	ServiceProxySpaceAccess(ctx context.Context, space, offering string) (bool, error)
 
 	// --- Files ------------------------------------------------------------
 
@@ -192,6 +197,14 @@ type AppSummary struct {
 	Status     AppStatus
 	HasStorage bool
 	Addons     []string
+}
+
+// AppImage is the running image and its persisted scan badge. Background
+// checks can read both from workload records without inspecting pods or routes.
+type AppImage struct{ Image, Security string }
+
+type AppImageProvider interface {
+	ListAppImages(context.Context) (map[AppRef]AppImage, error)
 }
 
 // SpaceConfigsProvider lists space settings in bulk. These settings authorize

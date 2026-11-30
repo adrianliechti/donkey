@@ -259,6 +259,7 @@ func registryConfigHost(address string) string {
 
 const (
 	DefaultNamespacePrefix = "donkey-"
+	DefaultStateDir        = "/var/lib/donkey"
 	// DefaultSystemNamespace is where the control plane lives unless an
 	// installation says otherwise. It doubles as the installation's identity,
 	// so two donkeys on one cluster cannot both keep it.

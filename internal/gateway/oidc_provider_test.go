@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -465,8 +466,8 @@ func TestWebOIDCPersistenceAndKeyRotation(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s.oidcStore = &storage.File{Path: filepath.Join(dir, "state.json")}
-	second := mcpRequest(t, s.handler(), "GET", "https://auth.example/oauth2/jwks", "auth.example", "", "")
+	restarted := &Server{cfg: s.cfg, oidcStore: &storage.File{Path: filepath.Join(dir, "state.json")}}
+	second := mcpRequest(t, restarted.handler(), "GET", "https://auth.example/oauth2/jwks", "auth.example", "", "")
 	var keys jose.JSONWebKeySet
 	if err := json.Unmarshal(second.Body.Bytes(), &keys); err != nil || len(keys.Keys) != 2 || keys.Keys[0].KeyID != old.Keys[0].KeyID {
 		t.Fatal("rotation did not retain previous public key")
@@ -568,6 +569,54 @@ type failedOIDCStore struct{}
 
 func (failedOIDCStore) Update(context.Context, func([]byte) ([]byte, error)) error {
 	return errors.New("store unavailable")
+}
+
+type countingOIDCStore struct {
+	storage.Store
+	calls atomic.Int32
+}
+
+func (s *countingOIDCStore) Update(ctx context.Context, fn func([]byte) ([]byte, error)) error {
+	s.calls.Add(1)
+	return s.Store.Update(ctx, fn)
+}
+
+func TestPublicKeysCoalesceStorageAndRespectRotation(t *testing.T) {
+	s := webOIDCTestServer(t)
+	rotation := time.Now().Truncate(time.Second).Add(30 * time.Second)
+	if err := s.updateOIDCState(t.Context(), func(state *oidcProviderState) error {
+		if err := ensureOIDCKeys(state); err != nil {
+			return err
+		}
+		state.Keys[0].Created = rotation.Add(-oidcKeyLifetime).Unix()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		store storage.Store
+		code  int
+	}{{s.oidcStore, http.StatusOK}, {failedOIDCStore{}, http.StatusServiceUnavailable}} {
+		counter := &countingOIDCStore{Store: tc.store}
+		fresh := &Server{cfg: s.cfg, oidcStore: counter}
+		var group sync.WaitGroup
+		for range 64 {
+			group.Go(func() {
+				rec := httptest.NewRecorder()
+				fresh.handleOIDCJWKS(rec, httptest.NewRequest("GET", "https://auth.example/oauth2/jwks", nil))
+				if rec.Code != tc.code {
+					t.Errorf("JWKS returned %d, want %d", rec.Code, tc.code)
+				}
+			})
+		}
+		group.Wait()
+		if counter.calls.Load() != 1 {
+			t.Fatalf("64 JWKS requests made %d storage calls", counter.calls.Load())
+		}
+		if tc.code == http.StatusOK && !fresh.jwks.until.Equal(rotation) {
+			t.Fatalf("public keys valid until %v, want rotation at %v", fresh.jwks.until, rotation)
+		}
+	}
 }
 
 func TestWebOIDCStorageFailureAndHostIsolation(t *testing.T) {

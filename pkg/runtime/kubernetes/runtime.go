@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 
+	"golang.org/x/sync/singleflight"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 
 	"github.com/adrianliechti/donkey/internal/addons"
@@ -65,6 +66,7 @@ type Runtime struct {
 	opts         Options
 	resolver     dnsResolver
 	fleet        fleetCache
+	proxyReads   singleflight.Group
 }
 
 var _ rt.Provider = (*Runtime)(nil)

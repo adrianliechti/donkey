@@ -110,3 +110,31 @@ func (r *Runtime) SpaceMaintenance(ctx context.Context, space string) (config.Sp
 func (r *Runtime) SetSpaceMaintenance(ctx context.Context, space string, state config.SpaceMaintenance) error {
 	return r.state.writeRecord(state, "spaces", space, "gateway-maintenance")
 }
+
+func (r *Runtime) ListMaintenanceSpaces(ctx context.Context) (map[string]rt.MaintenanceSpace, error) {
+	spaces, err := r.ListSpaces(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]rt.MaintenanceSpace, len(spaces))
+	for _, space := range spaces {
+		path := r.state.path("spaces", space)
+		dir, err := os.Stat(path)
+		record := rt.MaintenanceSpace{Err: err}
+		if err == nil {
+			record.State, record.Err = r.SpaceMaintenance(ctx, space)
+			record.Save = func(ctx context.Context, next config.SpaceMaintenance) error {
+				current, err := os.Stat(path)
+				if err != nil {
+					return err
+				}
+				if !os.SameFile(dir, current) {
+					return rt.ErrSpaceNotFound
+				}
+				return r.SetSpaceMaintenance(ctx, space, next)
+			}
+		}
+		out[space] = record
+	}
+	return out, nil
+}

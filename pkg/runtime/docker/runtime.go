@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -155,7 +156,7 @@ func New(opts Options) (*Runtime, error) {
 		return nil, err
 	}
 	if opts.StateDir == "" {
-		opts.StateDir = "/var/lib/donkey"
+		opts.StateDir = config.DefaultStateDir
 	}
 	if opts.ServerContainer == "" {
 		opts.ServerContainer = "donkey-server"
@@ -535,6 +536,18 @@ func (r *Runtime) removeContainer(ctx context.Context, id string) error {
 // --- Apps -----------------------------------------------------------------
 
 func (r *Runtime) ListApps(ctx context.Context) ([]rt.AppRef, error) {
+	workloads, err := r.workloads(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return slices.SortedFunc(maps.Keys(workloads), func(a, b rt.AppRef) int {
+		return cmp.Or(cmp.Compare(a.Space, b.Space), cmp.Compare(a.App, b.App))
+	}), nil
+}
+
+// A parked previous container still identifies an app during rollout. Only
+// the canonical container supplies its currently deployed image.
+func (r *Runtime) workloads(ctx context.Context) (map[rt.AppRef]*container.Summary, error) {
 	list, err := r.cli.ContainerList(ctx, container.ListOptions{
 		All: true,
 		Filters: filters.NewArgs(
@@ -546,29 +559,47 @@ func (r *Runtime) ListApps(ctx context.Context) ([]rt.AppRef, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []rt.AppRef
-	seen := map[string]bool{}
-	for _, c := range list {
+	out := make(map[rt.AppRef]*container.Summary, len(list))
+	for i := range list {
+		c := &list[i]
 		space, app := c.Labels[labelSpace], c.Labels[labelApp]
 		if space == "" || app == "" || !sameIdentity(c.Labels, appLabels(space, app, roleWorkload)) {
 			continue
 		}
-		// A stopped previous container can coexist with its candidate until
-		// readiness succeeds. They are versions of one app.
-		key := space + "/" + app
-		if seen[key] {
-			continue
+		ref := rt.AppRef{Space: space, App: app}
+		if slices.Contains(c.Names, "/"+ctrName(space, app)) {
+			out[ref] = c
+		} else if _, seen := out[ref]; !seen {
+			out[ref] = nil
 		}
-		seen[key] = true
-		out = append(out, rt.AppRef{Space: space, App: app})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Space != out[j].Space {
-			return out[i].Space < out[j].Space
-		}
-		return out[i].App < out[j].App
-	})
 	return out, nil
+}
+
+func (r *Runtime) ListAppImages(ctx context.Context) (map[rt.AppRef]rt.AppImage, error) {
+	workloads, err := r.workloads(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[rt.AppRef]rt.AppImage, len(workloads))
+	for ref, c := range workloads {
+		var image rt.AppImage
+		if c != nil {
+			spec, _ := r.runRecord(ref.Space, ref.App)
+			image = r.workloadImage(c.Labels, c.Image, spec)
+		}
+		out[ref] = image
+	}
+	return out, nil
+}
+
+func (r *Runtime) workloadImage(labels map[string]string, fallback string, spec *runSpec) rt.AppImage {
+	image := r.pushRef(cmp.Or(labels[labelImage], fallback))
+	security := labels[labelSecurity]
+	if spec != nil && r.pushRef(spec.Image) == image {
+		security = spec.Security
+	}
+	return rt.AppImage{Image: image, Security: security}
 }
 
 func (r *Runtime) Status(ctx context.Context, space, app string) (*rt.AppStatus, error) {
@@ -590,24 +621,18 @@ func (r *Runtime) Status(ctx context.Context, space, app string) (*rt.AppStatus,
 	st.Found = true
 	st.UpToDate = true
 	st.WantReplica = 1
-	st.Image = info.Config.Labels[labelImage]
-	if st.Image == "" {
-		st.Image = info.Config.Image
-	}
-	st.Image = r.pushRef(st.Image)
+	spec, _ := r.runRecord(space, app)
+	image := r.workloadImage(info.Config.Labels, info.Config.Image, spec)
+	st.Image, st.Security = image.Image, image.Security
 	st.Stack = info.Config.Labels[labelStack]
-	st.Security = info.Config.Labels[labelSecurity]
 	if p, err := strconv.Atoi(info.Config.Labels[labelPort]); err == nil {
 		st.Port = int32(p)
 	}
 	st.Mode = info.Config.Labels[labelMode]
 	st.CORS = info.Config.Labels[labelCORS]
-	if spec, err := r.runRecord(space, app); err == nil && spec != nil {
+	if spec != nil {
 		st.Mode = spec.Mode
 		st.CORS = spec.CORS
-		if r.pushRef(spec.Image) == st.Image {
-			st.Security = spec.Security
-		}
 	}
 	st.Restarts = int32(info.RestartCount)
 	if info.State != nil {

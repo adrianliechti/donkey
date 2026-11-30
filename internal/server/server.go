@@ -159,8 +159,20 @@ func (s *Server) routes() http.Handler {
 	// caller's token, which the orchestrator verifies again before it
 	// authorizes the space the upload actually names.
 	forward := s.orchestratorForwarder()
+	forwardChanges := forward.ServeHTTP
+	if fleet, ok := s.rt.(runtime.AppSummaryProvider); ok {
+		forwardChanges = func(w http.ResponseWriter, r *http.Request) {
+			defer fleet.InvalidateAppSummaries()
+			forward.ServeHTTP(w, r)
+		}
+	}
 	for _, route := range s.orchestrated() {
-		mux.Handle(route.pattern, s.auth(forward.ServeHTTP))
+		handler := forward.ServeHTTP
+		method, path, _ := strings.Cut(route.pattern, " ")
+		if method != http.MethodGet && (path == "/v1/spaces" || strings.HasPrefix(path, "/v1/spaces/") || path == "/v1/deploys" || path == "/v1/projects/deploys") {
+			handler = forwardChanges
+		}
+		mux.Handle(route.pattern, s.auth(handler))
 	}
 	// Apps live in a space, so their address does too.
 	mux.Handle("GET /v1/apps", s.auth(s.handleListApps))
@@ -352,12 +364,6 @@ func (s *Server) auth(next http.HandlerFunc) http.Handler {
 				ctx := context.WithValue(r.Context(), identityContextKey{}, id)
 				r = r.WithContext(context.WithValue(ctx, platformContextKey{}, settings))
 				if s.authorizeRoute(w, r) {
-					// A tunnel's requests are the service's, not changes to apps.
-					if r.Method != http.MethodGet && r.Method != http.MethodHead && !strings.Contains(r.Pattern, "/tunnel/") {
-						if provider, ok := s.rt.(runtime.AppSummaryProvider); ok {
-							defer provider.InvalidateAppSummaries()
-						}
-					}
 					next(w, r)
 				}
 				return

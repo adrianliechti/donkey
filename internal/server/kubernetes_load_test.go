@@ -11,6 +11,7 @@ import (
 
 	"github.com/adrianliechti/donkey/internal/config"
 	"github.com/adrianliechti/donkey/internal/identity"
+	"github.com/adrianliechti/donkey/internal/servicepolicy"
 	"github.com/adrianliechti/donkey/pkg/runtime/kubernetes"
 	"github.com/adrianliechti/donkey/pkg/runtime/kubernetes/manifests"
 	appsv1 "k8s.io/api/apps/v1"
@@ -272,4 +273,93 @@ func (f *kubernetesLoadFixture) takeReads(b testing.TB) int {
 	f.typed.ClearActions()
 	f.dynamic.ClearActions()
 	return reads
+}
+
+// Count the steady-state work with a real policy, canonical bindings and app
+// attachments. Every fixture is healthy, so a refresh should perform no writes.
+func TestKubernetesControlPlaneReadCounts(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		for _, size := range []struct{ apps, spaces int }{{1, 1}, {100, 10}} {
+			t.Run(fmt.Sprintf("shared=%t/apps=%d/spaces=%d", shared, size.apps, size.spaces), func(t *testing.T) {
+				f := newKubernetesLoadFixture(t, shared, false, size.apps, size.spaces)
+				policy, err := servicepolicy.Compile(&config.ServicePolicy{Rego: "package donkey.services\ndeny := []"}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s := &Server{rt: f.runtime, cfg: &Config{Domain: "example.com", SessionKey: testSessionKey, ServicePolicy: policy}}
+				f.handler = s.routes()
+				for i := range size.apps {
+					space, name := fmt.Sprintf("team-%d", i%size.spaces), fmt.Sprintf("db-%d", i)
+					ns := "donkey-" + space
+					if shared {
+						ns = "donkey-apps"
+					}
+					for _, owner := range []string{"", fmt.Sprintf("app-%d", i)} {
+						labels := manifests.AddonLabels(space, name, manifests.RoleBinding)
+						labels[manifests.LabelInstallation] = manifests.DefaultSystemNamespace
+						if owner != "" {
+							labels[manifests.LabelApp] = owner
+						}
+						binding := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name + owner, Labels: labels, Annotations: map[string]string{"donkey.local/addon-type": "postgres"}}, Data: map[string][]byte{"DATABASE_URL": []byte("postgres://fixture")}}
+						if _, err := f.typed.CoreV1().Secrets(ns).Create(t.Context(), binding, metav1.CreateOptions{}); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				f.typed.ClearActions()
+				rules := config.PlatformConfig{GatewayMaintenance: config.GatewayMaintenance{CriticalDays: 30, UnmaintainedDays: 7, NoncompliantDays: 7}}
+				if err := s.reconcileMaintenance(t.Context(), f.runtime, rules); err != nil {
+					t.Fatal(err)
+				}
+				maintenance := f.takeReads(t)
+				var inventory struct {
+					Addons []struct {
+						Name       string
+						AttachedTo []string
+					}
+					ServicePolicy struct{ Status string }
+				}
+				f.get(t, "/v1/spaces/team-0/services", &inventory)
+				if len(inventory.Addons) != size.apps/size.spaces || inventory.ServicePolicy.Status != "compliant" || len(inventory.Addons[0].AttachedTo) != 1 {
+					t.Fatalf("unexpected inventory: %+v", inventory)
+				}
+				services := f.takeReads(t)
+				s.rescanApps(t.Context(), time.Now())
+				rescans := f.takeReads(t)
+				// Dedicated placement also lists namespaces. Platform settings
+				// are already supplied to this pass by its one-minute poll.
+				maxMaintenance := 4
+				if shared {
+					maxMaintenance = 3
+				}
+				if maintenance > maxMaintenance || services > 2 || rescans > 1 {
+					t.Fatalf("Kubernetes reads: maintenance %d (max %d), service inventory %d (max 2), rescan scheduling %d (max 1)", maintenance, maxMaintenance, services, rescans)
+				}
+				if err := s.reconcileMaintenance(t.Context(), f.runtime, config.PlatformConfig{}); err != nil {
+					t.Fatal(err)
+				}
+				if reads := f.takeReads(t); reads > maxMaintenance-2 {
+					t.Fatalf("disabled maintenance read workloads or bindings: %d reads", reads)
+				}
+				ns, app := "donkey-team-0", "app-0"
+				if shared {
+					ns, app = "donkey-apps", "team-0-app-0"
+				}
+				deployments := f.typed.AppsV1().Deployments(ns)
+				dep, err := deployments.Get(t.Context(), app, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				dep.Annotations = map[string]string{manifests.AnnotationSecurity: `{"state":"clean","scannedAt":"2020-01-01T00:00:00Z"}`}
+				if _, err := deployments.Update(t.Context(), dep, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				f.typed.ClearActions()
+				due, err := s.rescanCandidates(t.Context(), time.Now())
+				if err != nil || len(due) != 1 || due[0].Space != "team-0" || due[0].App != "app-0" || f.takeReads(t) != 1 {
+					t.Fatalf("expected one list selecting only team-0/app-0: %+v %v", due, err)
+				}
+			})
+		}
+	}
 }

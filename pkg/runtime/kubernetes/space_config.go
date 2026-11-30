@@ -191,8 +191,8 @@ func (r *Runtime) SpaceConfig(ctx context.Context, space string) (config.SpaceCo
 
 func decodeSpaceConfig(cm *corev1.ConfigMap) (config.SpaceConfig, error) {
 	var settings config.SpaceConfig
-	raw, exists := cm.Data[spaceConfigKey]
-	if !exists {
+	raw := cm.Data[spaceConfigKey]
+	if raw == "" {
 		raw = cm.Data["config.json"]
 	}
 	if raw != "" {
@@ -213,44 +213,12 @@ var _ rt.SpaceConfigsProvider = (*Runtime)(nil)
 // with the workload overview. Legacy or conflicting markers use the existing
 // ownership-checked reader, so a bulk read cannot bypass migration or RBAC.
 func (r *Runtime) ListSpaceConfigs(ctx context.Context) (map[string]config.SpaceConfig, error) {
-	ns := r.opts.Placement.SharedNamespace // empty means NamespaceAll
-	list, err := r.c.Clientset.CoreV1().ConfigMaps(ns).List(ctx, metav1.ListOptions{
-		LabelSelector: fmt.Sprintf("%s=%s,%s=%s,%s", manifests.LabelInstallation, r.c.installation(),
-			manifests.LabelRole, manifests.RoleSpace, manifests.LabelSpace),
-	})
+	markers, err := r.listSpaceMarkers(ctx)
 	if err != nil {
 		return nil, err
 	}
-	markers := map[string]*corev1.ConfigMap{}
-	spaces := map[string]bool{}
-	for i := range list.Items {
-		cm := &list.Items[i]
-		space := cm.Labels[manifests.LabelSpace]
-		if space == "" || cm.Namespace != r.ns(space) || cm.DeletionTimestamp != nil ||
-			r.c.requireOwnedObject("ConfigMap", cm.Namespace, cm.Name, cm.Labels, manifests.SpaceLabels(space)) != nil {
-			continue
-		}
-		if r.opts.Placement.Shared() {
-			spaces[space] = true
-		}
-		if cm.Name == manifests.SpaceMarkerName(space) {
-			markers[space] = cm
-		}
-	}
-	if !r.opts.Placement.Shared() {
-		refs, err := r.c.ListSpaces(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, ref := range refs {
-			if ref.Namespace == r.ns(ref.Space) {
-				spaces[ref.Space] = true
-			}
-		}
-	}
-	out := make(map[string]config.SpaceConfig, len(spaces))
-	for space := range spaces {
-		cm := markers[space]
+	out := make(map[string]config.SpaceConfig, len(markers))
+	for space, cm := range markers {
 		_, current := mapValue(cm, spaceConfigKey)
 		_, legacy := mapValue(cm, "config.json")
 		var settings config.SpaceConfig
@@ -266,6 +234,47 @@ func (r *Runtime) ListSpaceConfigs(ctx context.Context) (map[string]config.Space
 		out[space] = settings
 	}
 	return out, nil
+}
+
+// Legacy spaces without a canonical marker are kept for the migration-aware reader.
+func (r *Runtime) listSpaceMarkers(ctx context.Context) (map[string]*corev1.ConfigMap, error) {
+	ns := r.opts.Placement.SharedNamespace // empty means NamespaceAll
+	list, err := r.c.Clientset.CoreV1().ConfigMaps(ns).List(ctx, metav1.ListOptions{
+		LabelSelector: fmt.Sprintf("%s=%s,%s=%s,%s", manifests.LabelInstallation, r.c.installation(),
+			manifests.LabelRole, manifests.RoleSpace, manifests.LabelSpace),
+	})
+	if err != nil {
+		return nil, err
+	}
+	markers := map[string]*corev1.ConfigMap{}
+	for i := range list.Items {
+		cm := &list.Items[i]
+		space := cm.Labels[manifests.LabelSpace]
+		if space == "" || cm.Namespace != r.ns(space) || cm.DeletionTimestamp != nil ||
+			r.c.requireOwnedObject("ConfigMap", cm.Namespace, cm.Name, cm.Labels, manifests.SpaceLabels(space)) != nil {
+			continue
+		}
+		if _, ok := markers[space]; !ok {
+			markers[space] = nil
+		}
+		if cm.Name == manifests.SpaceMarkerName(space) {
+			markers[space] = cm
+		}
+	}
+	if !r.opts.Placement.Shared() {
+		refs, err := r.c.ListSpaces(ctx)
+		if err != nil {
+			return nil, err
+		}
+		owned := make(map[string]*corev1.ConfigMap, len(refs))
+		for _, ref := range refs {
+			if ref.Namespace == r.ns(ref.Space) {
+				owned[ref.Space] = markers[ref.Space]
+			}
+		}
+		return owned, nil
+	}
+	return markers, nil
 }
 
 func mapValue(cm *corev1.ConfigMap, key string) (string, bool) {

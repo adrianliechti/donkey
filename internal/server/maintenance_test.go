@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -15,10 +16,7 @@ type memoryMaintenance struct {
 	writes int
 }
 
-func (m *memoryMaintenance) SpaceMaintenance(context.Context, string) (config.SpaceMaintenance, error) {
-	return m.state, nil
-}
-func (m *memoryMaintenance) SetSpaceMaintenance(_ context.Context, _ string, state config.SpaceMaintenance) error {
+func (m *memoryMaintenance) save(_ context.Context, state config.SpaceMaintenance) error {
 	m.state = state
 	m.writes++
 	return nil
@@ -37,9 +35,22 @@ deny contains "retire the legacy database" if { some service in input.services; 
 	first := time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC)
 	now := first
 	rules := config.PlatformConfig{GatewayMaintenance: config.GatewayMaintenance{CriticalDays: 30, UnmaintainedDays: 7, NoncompliantDays: 7}}
-	app := &runtime.AppStatus{Found: true, Image: "registry/team/api:20240101000000", Security: `{"state":"warning","summary":{"critical":1}}`}
-	apps := map[string]*runtime.AppStatus{"api": app}
-	observe := func() error { return s.observeSpaceMaintenance(ctx, store, "team", apps, rules, now) }
+	app := runtime.AppImage{Image: "registry/team/api:20240101000000", Security: `{"state":"warning","summary":{"critical":1}}`}
+	appKnown := true
+	observe := func() error {
+		record := runtime.MaintenanceSpace{State: store.state, Save: store.save}
+		var apps map[string]runtime.AppImage
+		if appKnown {
+			apps = map[string]runtime.AppImage{"api": app}
+		}
+		var verdicts map[string]bool
+		var err error
+		if rules.GatewayMaintenance.NoncompliantDays > 0 {
+			verdicts, err = s.maintenanceViolations(ctx, map[string]runtime.MaintenanceSpace{"team": record})
+		}
+		violation, known := verdicts["team"]
+		return errors.Join(err, s.observeSpaceMaintenance(ctx, "team", record, apps, rules, now, violation, known))
+	}
 	check := func(times config.MaintenanceTimes, spaceSince int64, writes int) {
 		t.Helper()
 		if store.state.NoncompliantSince != spaceSince || store.state.Apps["api"] != times || store.writes != writes {
@@ -68,13 +79,13 @@ deny contains "retire the legacy database" if { some service in input.services; 
 	}
 	check(both, start, 1)
 	delete(rt.inventory, "team")
-	apps["api"] = nil // Transient app read failure is independent of the now-compliant space.
+	appKnown = false // A failed workload list is independent of the now-compliant space.
 	if err := observe(); err != nil {
 		t.Fatal(err)
 	}
 	check(both, 0, 2)
 
-	apps["api"] = app
+	appKnown = true
 	app.Security = `{"state":"clean","summary":{"critical":0}}`
 	if err := observe(); err != nil {
 		t.Fatal(err)

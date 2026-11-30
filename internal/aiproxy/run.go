@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"os"
 	"time"
-
-	rt "github.com/adrianliechti/donkey/pkg/runtime"
 )
 
 // Config holds the machine proxy's listener and its single upstream.
@@ -43,8 +41,8 @@ func envOr(key, def string) string {
 // Run serves the proxy until the context is cancelled. The provider supplies
 // the valid machine tokens — the only thing this process asks the cluster
 // for, and read-only.
-func Run(ctx context.Context, cfg *Config, provider rt.Provider) error {
-	handler, err := Handler(cfg.UpstreamURL, cfg.UpstreamKey, provider.AIProxyTokens)
+func Run(ctx context.Context, cfg *Config, tokens Tokens) error {
+	handler, err := Handler(cfg.UpstreamURL, cfg.UpstreamKey, tokens)
 	if err != nil {
 		return err
 	}

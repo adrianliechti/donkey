@@ -49,6 +49,14 @@ type GatewayBackend interface {
 // MaintenanceStore is written by the orchestrator. Each space's record
 // follows the lifecycle of its space and is read in the gateway's route poll.
 type MaintenanceStore interface {
-	SpaceMaintenance(context.Context, string) (config.SpaceMaintenance, error)
-	SetSpaceMaintenance(context.Context, string, config.SpaceMaintenance) error
+	AppImageProvider
+	ListMaintenanceSpaces(context.Context) (map[string]MaintenanceSpace, error)
+}
+
+// Save updates the same space generation that supplied State. An invalid
+// record can be reported without dropping healthy spaces from the pass.
+type MaintenanceSpace struct {
+	State config.SpaceMaintenance
+	Err   error
+	Save  func(context.Context, config.SpaceMaintenance) error
 }

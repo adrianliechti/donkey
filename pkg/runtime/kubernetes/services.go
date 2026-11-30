@@ -336,16 +336,17 @@ func (r *Runtime) ServiceEndpoint(ctx context.Context, space, name string) (stri
 }
 
 func (r *Runtime) ListServices(ctx context.Context, space, owner string) ([]rt.ServiceBindingInfo, error) {
-	bindings, err := r.c.ListAddonBindings(ctx, r.ns(space), space, owner)
-	if err != nil {
-		return nil, err
-	}
 	if owner == addons.SharedOwner || owner == addons.AllOwners {
-		records, err := r.pluginServices(ctx, space)
+		inventories, err := r.serviceInventories(ctx, space, owner)
 		if err != nil {
 			return nil, err
 		}
-		return rt.IncludePluginServices(bindings, records)
+		inventory := inventories[space]
+		return inventory.Bindings, inventory.Err
+	}
+	bindings, err := r.c.ListAddonBindings(ctx, r.ns(space), space, owner)
+	if err != nil {
+		return nil, err
 	}
 	shared, err := r.c.ListAddonBindings(ctx, r.ns(space), space, "")
 	if err != nil {
@@ -361,6 +362,59 @@ func (r *Runtime) ListServices(ctx context.Context, space, owner string) ([]rt.S
 		}
 	}
 	return bindings, nil
+}
+
+func (r *Runtime) ListServiceInventories(ctx context.Context) (map[string]rt.ServiceInventory, error) {
+	return r.serviceInventories(ctx, "", addons.AllOwners)
+}
+
+// The portal reads one space; reconciliation reads every workload space in
+// the same list. Credentials are used only to recognize legacy binding types.
+func (r *Runtime) serviceInventories(ctx context.Context, onlySpace, owner string) (map[string]rt.ServiceInventory, error) {
+	namespaces := r.workloadNamespaces()
+	spaceSelector := manifests.LabelSpace
+	if onlySpace != "" {
+		namespaces = []string{r.ns(onlySpace)}
+		spaceSelector += "=" + onlySpace
+	}
+	selector := fmt.Sprintf("%s=%s,%s,%s in (%s,%s),%s", manifests.LabelInstallation, r.c.installation(), spaceSelector, manifests.LabelRole, manifests.RoleBinding, manifests.RoleProvisioning, manifests.LabelAddon)
+	inventories := map[string]rt.ServiceInventory{}
+	provisioning := map[string][]*addons.Provisioning{}
+	for _, ns := range namespaces {
+		secrets, err := r.c.Clientset.CoreV1().Secrets(ns).List(ctx, metav1.ListOptions{LabelSelector: selector})
+		if err != nil {
+			return nil, err
+		}
+		for i := range secrets.Items {
+			sec := &secrets.Items[i]
+			space := sec.Labels[manifests.LabelSpace]
+			if !config.ValidName(space) || sec.Namespace != r.ns(space) {
+				continue
+			}
+			inventory := inventories[space]
+			switch sec.Labels[manifests.LabelRole] {
+			case manifests.RoleBinding:
+				if b, ok := r.c.bindingInfo(sec, space, owner); ok {
+					inventory.Bindings = append(inventory.Bindings, b)
+				}
+			case manifests.RoleProvisioning:
+				p, err := r.decodePluginState(sec, space, sec.Labels[manifests.LabelAddon])
+				if err != nil {
+					inventory.Err = err
+				} else {
+					provisioning[space] = append(provisioning[space], p)
+				}
+			}
+			inventories[space] = inventory
+		}
+	}
+	for space, inv := range inventories {
+		if inv.Err == nil {
+			inv.Bindings, inv.Err = rt.IncludePluginServices(inv.Bindings, provisioning[space])
+			inventories[space] = inv
+		}
+	}
+	return inventories, nil
 }
 
 func (r *Runtime) serviceProxyURL() string {

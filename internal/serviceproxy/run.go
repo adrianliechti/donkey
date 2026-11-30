@@ -15,8 +15,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/adrianliechti/donkey/internal/config"
-	"github.com/adrianliechti/donkey/pkg/runtime"
-	"github.com/adrianliechti/donkey/pkg/runtime/docker"
+	"github.com/adrianliechti/donkey/internal/storage"
 )
 
 type Config struct {
@@ -45,17 +44,14 @@ func FromEnv() (*Config, error) {
 	return cfg, cfg.Services.Validate()
 }
 
-func Run(ctx context.Context, cfg *Config, provider runtime.Provider) error {
-	handler, err := handlerWithTests(cfg.Services, provider.ServiceProxyAccess, provider.ServiceProxySpaceAccess, cfg.TestKey)
+func Run(ctx context.Context, cfg *Config, access, spaceAccess Access) error {
+	handler, err := handlerWithTests(cfg.Services, access, spaceAccess, cfg.TestKey)
 	if err != nil {
 		return err
 	}
 	var dynamic *reloadHandler
 	if cfg.File != "" {
-		// On Docker the file is a state record the server rewrites: read as
-		// services.yaml first, then a services.json left by older versions —
-		// the path installations configured.
-		dynamic = &reloadHandler{read: func() ([]byte, error) { return docker.ReadRecordFile(cfg.File) }, access: provider.ServiceProxyAccess, spaceAccess: provider.ServiceProxySpaceAccess, testKey: cfg.TestKey, interval: 30 * time.Second}
+		dynamic = &reloadHandler{read: func() ([]byte, error) { return storage.ReadRecordFile(cfg.File) }, access: access, spaceAccess: spaceAccess, testKey: cfg.TestKey, interval: 30 * time.Second}
 		handler = dynamic
 	}
 	srv := &http.Server{Addr: cfg.Listen, ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

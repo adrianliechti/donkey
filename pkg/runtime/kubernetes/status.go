@@ -181,30 +181,32 @@ func (c *Client) ListAddonBindings(ctx context.Context, namespace, space, app st
 		return nil, err
 	}
 	var out []rt.ServiceBindingInfo
-	for _, sec := range secrets.Items {
-		name := sec.Labels[manifests.LabelAddon]
-		if name == "" {
-			continue
+	for i := range secrets.Items {
+		if b, ok := c.bindingInfo(&secrets.Items[i], space, app); ok {
+			out = append(out, b)
 		}
-		identity := manifests.AddonLabels(space, name, manifests.RoleBinding)
-		if app == addons.AllOwners {
-			identity[manifests.LabelApp] = sec.Labels[manifests.LabelApp]
-		} else if app != "" {
-			identity[manifests.LabelApp] = app
-		}
-		if c.requireOwnedObject("Secret", namespace, sec.Name, sec.Labels, identity) != nil {
-			continue
-		}
-		metadata := bindingMetadata(&sec)
-		b := rt.ServiceBindingInfo{Owner: sec.Labels[manifests.LabelApp], Name: name, Type: metadata.Type, Protocol: metadata.Protocol, Parameters: metadata.Parameters}
-		for k := range sec.Data {
-			b.Keys = append(b.Keys, k)
-		}
-		sort.Strings(b.Keys)
-		out = append(out, b)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
+}
+
+func (c *Client) bindingInfo(sec *corev1.Secret, space, app string) (rt.ServiceBindingInfo, bool) {
+	name, owner := sec.Labels[manifests.LabelAddon], sec.Labels[manifests.LabelApp]
+	if name == "" || app != addons.AllOwners && app != owner {
+		return rt.ServiceBindingInfo{}, false
+	}
+	identity := manifests.AddonLabels(space, name, manifests.RoleBinding)
+	identity[manifests.LabelApp] = owner
+	if c.requireOwnedObject("Secret", sec.Namespace, sec.Name, sec.Labels, identity) != nil {
+		return rt.ServiceBindingInfo{}, false
+	}
+	metadata := bindingMetadata(sec)
+	b := rt.ServiceBindingInfo{Owner: owner, Name: name, Type: metadata.Type, Protocol: metadata.Protocol, Parameters: metadata.Parameters}
+	for k := range sec.Data {
+		b.Keys = append(b.Keys, k)
+	}
+	sort.Strings(b.Keys)
+	return b, true
 }
 
 // ListAddonAttachments names the apps holding a copy of the shared addon's

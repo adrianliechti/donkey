@@ -32,12 +32,7 @@ import (
 )
 
 type Config struct {
-	// Runtime is which provider's world the gateway lives in: "kubernetes"
-	// (the default — routes from ConfigMaps, certificates in Secrets) or
-	// "docker" (routes and certificates from the shared state directory).
-	Runtime string
-	// StateDir is the persistent gateway state directory. The composition
-	// root also passes it to Docker's route/TLS adapter.
+	// StateDir holds persistent gateway state across restarts.
 	StateDir string
 
 	// Listen serves plain http (the https redirect, and ACME HTTP-01
@@ -56,14 +51,8 @@ type Config struct {
 	// ACME endpoint (staging, or an internal CA speaking ACME).
 	ACMEEmail     string
 	ACMEDirectory string
-	// SystemNamespace is where cert-manager Secrets and the gateway's ACME/CA
-	// state live.
+	// SystemNamespace identifies the installation in gateway telemetry.
 	SystemNamespace string
-	// WorkloadNamespace, when set, is the single namespace apps live in.
-	// Together with SystemNamespace it is the whole of what this gateway may
-	// read — and what stops it from picking up a second installation's routes
-	// and serving that installation's apps under this one's TLS and login.
-	WorkloadNamespace string
 	// ServerHost is the console's hostname — always entitled to a
 	// certificate, whatever the routing table says.
 	ServerHost string
@@ -96,16 +85,14 @@ type Config struct {
 
 func FromEnv() (*Config, error) {
 	c := &Config{
-		Runtime:           envOr("DONKEY_RUNTIME", "kubernetes"),
-		StateDir:          envOr("DONKEY_STATE_DIR", "/var/lib/donkey"),
+		StateDir:          envOr("DONKEY_STATE_DIR", config.DefaultStateDir),
 		Listen:            envOr("DONKEY_LISTEN", ":8090"),
 		TLSListen:         envOr("DONKEY_TLS_LISTEN", ":8443"),
 		HealthListen:      envOr("DONKEY_HEALTH_LISTEN", ":8091"),
 		TLSMode:           envOr("DONKEY_TLS_MODE", "acme"),
 		ACMEEmail:         os.Getenv("DONKEY_ACME_EMAIL"),
 		ACMEDirectory:     os.Getenv("DONKEY_ACME_DIRECTORY"),
-		SystemNamespace:   envOr("DONKEY_SYSTEM_NAMESPACE", "donkey-system"),
-		WorkloadNamespace: os.Getenv("DONKEY_WORKLOAD_NAMESPACE"),
+		SystemNamespace:   envOr("DONKEY_SYSTEM_NAMESPACE", config.DefaultSystemNamespace),
 		ServerHost:        os.Getenv("DONKEY_SERVER_HOST"),
 		OIDCIssuer:        os.Getenv("DONKEY_OIDC_ISSUER"),
 		OIDCClientID:      os.Getenv("DONKEY_OIDC_CLIENT_ID"),
@@ -262,6 +249,7 @@ type Server struct {
 	oauthRefreshUsed map[string]int64
 	// Web-app OIDC state uses persistent transactions for codes, grants and keys.
 	oidcStore storage.Store
+	jwks      oidcPublicKeys
 }
 
 func New(cfg *Config, backend runtime.GatewayBackend, state storage.Store) (*Server, error) {

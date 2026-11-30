@@ -98,8 +98,14 @@ func TestGatewaySnapshotContainsOwnedPolicies(t *testing.T) {
 	platform := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: manifests.SystemConfigMapName, Namespace: "system",
 		Labels: map[string]string{manifests.LabelInstallation: "system", manifests.LabelRole: manifests.SystemRole(manifests.ServerName)}},
 		Data: map[string]string{"platform.yaml": "gatewayMaintenance:\n  noncompliantDays: 1\n"}}
-	client := fake.NewClientset(space, cm, foreign, platform)
-	adapter := &GatewayAdapter{Client: (&Client{Clientset: client}).ForInstallation("system", "workloads"), Namespace: "system"}
+	misplacedPlatform := platform.DeepCopy()
+	misplacedPlatform.Namespace = "workloads"
+	misplacedPlatform.Data["platform.yaml"] = "invalid: true"
+	misplacedSpace := space.DeepCopy()
+	misplacedSpace.Namespace = "system"
+	misplacedSpace.Data["config.yaml"] = "invalid: true"
+	client := fake.NewClientset(space, cm, foreign, platform, misplacedSpace, misplacedPlatform)
+	adapter := &GatewayAdapter{Client: (&Client{Clientset: client}).ForInstallation("system", "workloads"), Namespace: "system", Placement: manifests.Placement{SharedNamespace: "workloads"}}
 	snapshot, err := adapter.GatewaySnapshot(context.Background())
 	if err != nil || len(snapshot.Routes) != 1 || snapshot.Routes[0].Space != "team" || len(snapshot.Spaces["team"].Viewers.Groups) != 1 || snapshot.Maintenance["team"].NoncompliantSince != 1234 {
 		t.Fatalf("bad snapshot: %+v %v", snapshot, err)
@@ -118,6 +124,17 @@ func TestGatewaySnapshotContainsOwnedPolicies(t *testing.T) {
 	}
 	if _, err := adapter.GatewaySnapshot(context.Background()); err == nil {
 		t.Fatal("invalid policy did not fail closed")
+	}
+}
+
+func TestGatewayListsColocatedNamespacesOnce(t *testing.T) {
+	client := fake.NewClientset()
+	adapter := &GatewayAdapter{Client: (&Client{Clientset: client}).ForInstallation("shared", "shared"), Namespace: "shared"}
+	if _, err := adapter.GatewaySnapshot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if actions := client.Actions(); len(actions) != 1 || !actions[0].Matches("list", "configmaps") || actions[0].GetNamespace() != "shared" {
+		t.Fatalf("colocated gateway made unexpected calls: %v", actions)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -676,10 +677,16 @@ func (s *Server) handleListSpaceServices(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	bindings, err := s.rt.ListServices(r.Context(), space, addons.SharedOwner)
+	bindings, err := s.rt.ListServices(r.Context(), space, addons.AllOwners)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
+	}
+	attachments := map[string][]string{}
+	for _, b := range bindings {
+		if b.Owner != addons.SharedOwner {
+			attachments[b.Name] = append(attachments[b.Name], b.Owner)
+		}
 	}
 	type entry struct {
 		config.OfferingPolicyMetadata
@@ -701,11 +708,11 @@ func (s *Server) handleListSpaceServices(w http.ResponseWriter, r *http.Request)
 	metadata := map[string]config.OfferingPolicyMetadata{}
 	out := []entry{}
 	for _, b := range bindings {
-		attached, err := s.rt.ServiceAttachments(r.Context(), space, b.Name)
-		if err != nil {
-			writeErr(w, http.StatusBadGateway, err)
-			return
+		if b.Owner != addons.SharedOwner {
+			continue
 		}
+		attached := attachments[b.Name]
+		slices.Sort(attached)
 		if attached == nil {
 			attached = []string{}
 		}
@@ -726,7 +733,7 @@ func (s *Server) handleListSpaceServices(w http.ResponseWriter, r *http.Request)
 	}
 	response := map[string]any{"addons": out}
 	if s.cfg.ServicePolicy != nil {
-		reason, err := runtime.CurrentServicePolicy(r.Context(), s.rt, s.cfg.ServicePolicy, space)
+		reason, err := runtime.EvaluateServicePolicy(r.Context(), s.cfg.ServicePolicy, space, bindings)
 		status := "compliant"
 		if err != nil {
 			status, reason = "unknown", err.Error()

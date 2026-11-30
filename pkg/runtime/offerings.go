@@ -142,7 +142,9 @@ func IncludePluginServices(bindings []ServiceBindingInfo, records []*addons.Prov
 				return nil, fmt.Errorf("conflicting offering IDs for service %s", b.Name)
 			}
 			b.Type, b.Offering = p.Type, p.Offering
-			bound[b.Name] = true
+			if b.Owner == addons.SharedOwner {
+				bound[b.Name] = true
+			}
 		}
 	}
 	for name, p := range byName {

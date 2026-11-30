@@ -3,16 +3,63 @@ package kubernetes
 import (
 	"context"
 	"net/url"
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/adrianliechti/donkey/internal/addons"
 	"github.com/adrianliechti/donkey/pkg/runtime/kubernetes/manifests"
 )
+
+func TestConcurrentProxyCallsShareOnlyLiveReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const space, app, ip = "team", "web", "10.0.0.1"
+		labels := manifests.Labels(space, app, manifests.RoleWorkload)
+		labels[manifests.LabelInstallation] = manifests.DefaultSystemNamespace
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "workloads", Name: app, Labels: labels}, Status: corev1.PodStatus{PodIP: ip}}
+		client := fake.NewClientset(pod)
+		r := NewRuntime(&Client{Clientset: client}, Options{Placement: manifests.Placement{SharedNamespace: "workloads"}})
+		binding := spaceBindingSecret(space, "team-endpoint", "workloads", "endpoint", map[string]string{
+			addons.ProxyEnvKey("erp"): addons.ProxyBindingURL(r.serviceProxyURL(), "erp"),
+		}, addons.Metadata{Type: "erp"})
+		binding.Labels[manifests.LabelInstallation] = manifests.DefaultSystemNamespace
+		secrets := client.CoreV1().Secrets("workloads")
+		if _, err := secrets.Create(t.Context(), binding, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		client.ClearActions()
+		client.PrependReactor("list", "*", func(ktesting.Action) (bool, k8sruntime.Object, error) {
+			time.Sleep(time.Second) // fake time lets every caller join the active read
+			return false, nil, nil
+		})
+		var group sync.WaitGroup
+		for range 64 {
+			group.Go(func() {
+				if ok, err := r.ServiceProxyAccess(t.Context(), ip, "erp"); !ok || err != nil {
+					t.Errorf("proxy access: %v %v", ok, err)
+				}
+			})
+		}
+		group.Wait()
+		actions := client.Actions()
+		if len(actions) != 2 || !actions[0].Matches("list", "pods") || !actions[1].Matches("list", "secrets") {
+			t.Fatalf("64 concurrent proxy requests made %d Kubernetes calls", len(actions))
+		}
+		if err := secrets.Delete(t.Context(), binding.Name, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := r.ServiceProxyAccess(t.Context(), ip, "erp"); ok || err != nil {
+			t.Fatalf("removed binding still grants access: %v %v", ok, err)
+		}
+	})
+}
 
 func TestServiceBindingsSeparateSpacesInBothPlacements(t *testing.T) {
 	for _, shared := range []bool{false, true} {

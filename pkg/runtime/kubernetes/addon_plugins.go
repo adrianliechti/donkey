@@ -241,25 +241,6 @@ func (r *Runtime) pluginServiceNames(ctx context.Context, space string) ([]strin
 	return names, nil
 }
 
-func (r *Runtime) pluginServices(ctx context.Context, space string) ([]*addons.Provisioning, error) {
-	secrets, err := r.pluginRecords(ctx, space)
-	if err != nil {
-		return nil, err
-	}
-	var records []*addons.Provisioning
-	for i := range secrets.Items {
-		secret := &secrets.Items[i]
-		if name := secret.Labels[manifests.LabelAddon]; name != "" {
-			record, err := r.decodePluginState(secret, space, name)
-			if err != nil {
-				return nil, err
-			}
-			records = append(records, record)
-		}
-	}
-	return records, nil
-}
-
 // Reconcile after installation changes too: enabling a fence must retain
 // existing plugin connections, and disabling it must remove additive rules.
 func (r *Runtime) reconcilePluginEgress(ctx context.Context, space string) error {

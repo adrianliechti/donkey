@@ -8,6 +8,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/adrianliechti/donkey/internal/addons"
 	"github.com/adrianliechti/donkey/internal/config"
 	"github.com/adrianliechti/donkey/pkg/runtime"
 )
@@ -19,8 +20,6 @@ func (s *Server) maintenanceLoop(ctx context.Context) {
 	if !ok {
 		return
 	}
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
 	// Sweep once after a restart or a disable, then leave idle installations alone.
 	cleared := false
 	for {
@@ -38,109 +37,131 @@ func (s *Server) maintenanceLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-time.After(time.Minute):
 		}
 	}
 }
 
 func (s *Server) reconcileMaintenance(ctx context.Context, store runtime.MaintenanceStore, platform config.PlatformConfig) error {
-	spaces, err := s.rt.ListSpaces(ctx)
-	if err != nil {
+	spaces, err := store.ListMaintenanceSpaces(ctx)
+	if err != nil || len(spaces) == 0 {
 		return err
 	}
-	bySpace := make(map[string]map[string]*runtime.AppStatus)
 	rules := platform.GatewayMaintenance
-	var errs []error
-	var appErr error
+	var apps map[runtime.AppRef]runtime.AppImage
+	var appErr, policyErr error
 	if rules.CriticalDays > 0 || rules.UnmaintainedDays > 0 {
-		var apps []inventoryApp
-		apps, appErr = s.runningApps(ctx)
-		if appErr != nil {
-			errs = append(errs, fmt.Errorf("listing apps: %w", appErr))
+		apps, appErr = store.ListAppImages(ctx)
+	}
+	bySpace := map[string]map[string]runtime.AppImage{}
+	for ref, image := range apps {
+		if bySpace[ref.Space] == nil {
+			bySpace[ref.Space] = map[string]runtime.AppImage{}
 		}
-		for i := range apps {
-			app := &apps[i]
-			if bySpace[app.Space] == nil {
-				bySpace[app.Space] = make(map[string]*runtime.AppStatus)
-			}
-			bySpace[app.Space][app.App] = &app.Status
-		}
+		bySpace[ref.Space][ref.App] = image
+	}
+	var violations map[string]bool
+	if rules.NoncompliantDays > 0 && s.cfg.ServicePolicy != nil {
+		violations, policyErr = s.maintenanceViolations(ctx, spaces)
 	}
 	now := time.Now()
-	for _, space := range spaces {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	errs := []error{appErr, policyErr}
+	for space, record := range spaces {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		apps := bySpace[space]
-		if apps == nil && appErr == nil {
-			apps = map[string]*runtime.AppStatus{}
+		images := bySpace[space]
+		if images == nil && appErr == nil {
+			images = map[string]runtime.AppImage{}
 		}
-		if err := s.observeSpaceMaintenance(ctx, store, space, apps, platform, now); err != nil && !errors.Is(err, runtime.ErrSpaceNotFound) {
+		violates, known := violations[space]
+		if err := s.observeSpaceMaintenance(ctx, space, record, images, platform, now, violates, known || s.cfg.ServicePolicy == nil); err != nil && !errors.Is(err, runtime.ErrSpaceNotFound) {
 			errs = append(errs, fmt.Errorf("%s: %w", space, err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (s *Server) observeSpaceMaintenance(ctx context.Context, store runtime.MaintenanceStore, space string, apps map[string]*runtime.AppStatus, platform config.PlatformConfig, now time.Time) error {
-	mu := s.spaceLock(space)
-	mu.RLock()
-	defer mu.RUnlock()
-	before, err := store.SpaceMaintenance(ctx, space)
-	if err != nil {
-		return err
-	}
-	rules := platform.GatewayMaintenance
-	next := config.SpaceMaintenance{Apps: make(map[string]config.MaintenanceTimes)}
-	// A failed fleet read says nothing about app removal. Preserve observations
-	// for enabled app rules and still evaluate the independent space policy.
-	if apps == nil {
-		apps = make(map[string]*runtime.AppStatus, len(before.Apps))
-		for name := range before.Apps {
-			apps[name] = nil
+// Absent decisions are unknown. A failed policy read never clears a confirmed violation.
+func (s *Server) maintenanceViolations(ctx context.Context, spaces map[string]runtime.MaintenanceSpace) (map[string]bool, error) {
+	var inventories map[string]runtime.ServiceInventory
+	batch, canBatch := s.rt.(runtime.ServiceInventoryProvider)
+	if canBatch {
+		var err error
+		inventories, err = batch.ListServiceInventories(ctx)
+		if err != nil {
+			return nil, err
 		}
 	}
-	for name, status := range apps {
+	result := make(map[string]bool, len(spaces))
+	var errs []error
+	for space := range spaces {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		inv := inventories[space]
+		if !canBatch {
+			inv.Bindings, inv.Err = s.rt.ListServices(ctx, space, addons.AllOwners)
+		}
+		var reason string
+		if inv.Err == nil {
+			reason, inv.Err = runtime.EvaluateServicePolicy(ctx, s.cfg.ServicePolicy, space, inv.Bindings)
+		}
+		if inv.Err != nil {
+			errs = append(errs, fmt.Errorf("%s service policy: %w", space, inv.Err))
+			continue
+		}
+		result[space] = reason != ""
+	}
+	return result, errors.Join(errs...)
+}
+
+func (s *Server) observeSpaceMaintenance(ctx context.Context, space string, record runtime.MaintenanceSpace, apps map[string]runtime.AppImage, platform config.PlatformConfig, now time.Time, violates, policyKnown bool) error {
+	if record.Err != nil {
+		return record.Err
+	}
+	before := record.State
+	rules := platform.GatewayMaintenance
+	next := config.SpaceMaintenance{Apps: make(map[string]config.MaintenanceTimes)}
+	// A failed workload list leaves existing observations in place.
+	if apps == nil {
+		apps = make(map[string]runtime.AppImage, len(before.Apps))
+		for name := range before.Apps {
+			apps[name] = runtime.AppImage{}
+		}
+	}
+	for name, image := range apps {
 		times := before.Apps[name]
 		if rules.CriticalDays == 0 {
 			times.CriticalSince = 0
+		} else if scan := parseSecurity(image.Security); scan != nil {
+			times.CriticalSince = conditionSince(times.CriticalSince, scan.Summary.Critical > 0, now)
 		}
 		if rules.UnmaintainedDays == 0 {
 			times.UnmaintainedSince = 0
-		}
-		if status != nil && status.Found {
-			if rules.UnmaintainedDays > 0 && status.Image != "" {
-				_, stale := unmaintainedBuild(status.Image, platform.UnmaintainedAfter(), now)
-				times.UnmaintainedSince = conditionSince(times.UnmaintainedSince, stale, now)
-			}
-			if rules.CriticalDays > 0 {
-				if scan := parseSecurity(status.Security); scan != nil {
-					times.CriticalSince = conditionSince(times.CriticalSince, scan.Summary.Critical > 0, now)
-				}
-			}
+		} else if image.Image != "" {
+			_, old := unmaintainedBuild(image.Image, platform.UnmaintainedAfter(), now)
+			times.UnmaintainedSince = conditionSince(times.UnmaintainedSince, old, now)
 		}
 		if times != (config.MaintenanceTimes{}) {
 			next.Apps[name] = times
 		}
 	}
-	var policyErr error
 	if rules.NoncompliantDays > 0 {
-		var reason string
-		reason, policyErr = runtime.CurrentServicePolicy(ctx, s.rt, s.cfg.ServicePolicy, space)
 		next.NoncompliantSince = before.NoncompliantSince
-		if policyErr == nil {
-			next.NoncompliantSince = conditionSince(before.NoncompliantSince, reason != "", now)
+		if policyKnown {
+			next.NoncompliantSince = conditionSince(before.NoncompliantSince, violates, now)
 		}
 	}
-	if next.NoncompliantSince != before.NoncompliantSince || !maps.Equal(next.Apps, before.Apps) {
-		if err := store.SetSpaceMaintenance(ctx, space, next); err != nil {
-			return err
-		}
+	if next.NoncompliantSince == before.NoncompliantSince && maps.Equal(next.Apps, before.Apps) {
+		return nil
 	}
-	if policyErr != nil {
-		return fmt.Errorf("checking service policy: %w", policyErr)
-	}
-	return nil
+	// Serialize with space deletion. The store also checks the identity/version
+	// captured by its bulk read before publishing the new record.
+	mu := s.spaceLock(space)
+	mu.RLock()
+	defer mu.RUnlock()
+	return record.Save(ctx, next)
 }
 
 func conditionSince(previous int64, active bool, now time.Time) int64 {

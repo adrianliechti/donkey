@@ -37,6 +37,16 @@ type ServiceSelection struct {
 	catalog  map[string]*addonv1.Offering
 }
 
+// A damaged provisioning record affects only its own space's decision.
+type ServiceInventory struct {
+	Bindings []ServiceBindingInfo
+	Err      error
+}
+
+type ServiceInventoryProvider interface {
+	ListServiceInventories(context.Context) (map[string]ServiceInventory, error)
+}
+
 func ReadServiceSelection(ctx context.Context, r serviceAccessReader, policy *servicepolicy.Policy, space string) (*ServiceSelection, error) {
 	if policy == nil {
 		return nil, nil
@@ -45,6 +55,10 @@ func ReadServiceSelection(ctx context.Context, r serviceAccessReader, policy *se
 	if err != nil {
 		return nil, err
 	}
+	return newServiceSelection(policy, space, bindings)
+}
+
+func newServiceSelection(policy *servicepolicy.Policy, space string, bindings []ServiceBindingInfo) (*ServiceSelection, error) {
 	s := &ServiceSelection{policy: policy, space: space, existing: map[string]ServiceBindingInfo{},
 		owners: map[[2]string]bool{}, catalog: map[string]*addonv1.Offering{}}
 	for _, b := range bindings {
@@ -61,10 +75,13 @@ func ReadServiceSelection(ctx context.Context, r serviceAccessReader, policy *se
 	return s, nil
 }
 
-// CurrentServicePolicy assesses everything already present, independently of admission.
-func CurrentServicePolicy(ctx context.Context, r serviceAccessReader, policy *servicepolicy.Policy, space string) (string, error) {
-	s, err := ReadServiceSelection(ctx, r, policy, space)
-	if err != nil || s == nil {
+// EvaluateServicePolicy assesses the already-read inventory, including attachments.
+func EvaluateServicePolicy(ctx context.Context, policy *servicepolicy.Policy, space string, bindings []ServiceBindingInfo) (string, error) {
+	if policy == nil {
+		return "", nil
+	}
+	s, err := newServiceSelection(policy, space, bindings)
+	if err != nil {
 		return "", err
 	}
 	return s.decision(ctx, s.existing)

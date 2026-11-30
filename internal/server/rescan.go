@@ -27,8 +27,6 @@ func (s *Server) scanLoop(ctx context.Context) {
 	if _, ok := s.rt.(runtime.SecurityProvider); !ok {
 		return
 	}
-	ticker := time.NewTicker(min(interval, scanRetryInterval))
-	defer ticker.Stop()
 	for {
 		if ctx.Err() != nil {
 			return
@@ -37,7 +35,7 @@ func (s *Server) scanLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-time.After(min(interval, scanRetryInterval)):
 		}
 	}
 }
@@ -59,7 +57,7 @@ func (s *Server) rescanApps(ctx context.Context, now time.Time) {
 		return
 	}
 	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	apps, err := s.rt.ListApps(listCtx)
+	apps, err := s.rescanCandidates(listCtx, now)
 	cancel()
 	if err != nil {
 		if ctx.Err() == nil {
@@ -78,6 +76,24 @@ func (s *Server) rescanApps(ctx context.Context, now time.Time) {
 			log.Printf("rescan app=%s space=%s: %v", app.App, app.Space, err)
 		}
 	}
+}
+
+func (s *Server) rescanCandidates(ctx context.Context, now time.Time) ([]runtime.AppRef, error) {
+	provider, ok := s.rt.(runtime.AppImageProvider)
+	if !ok {
+		return s.rt.ListApps(ctx)
+	}
+	images, err := provider.ListAppImages(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var due []runtime.AppRef
+	for ref, image := range images {
+		if image.Image != "" && scanDue(parseSecurity(image.Security), now, s.cfg.Build.Scan.RescanInterval()) {
+			due = append(due, ref)
+		}
+	}
+	return due, nil
 }
 
 // Brief locks protect the snapshot and publication. Matching happens outside

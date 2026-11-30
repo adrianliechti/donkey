@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
 
 	"github.com/adrianliechti/donkey/internal/config"
 	"github.com/adrianliechti/donkey/internal/servicepolicy"
@@ -32,23 +31,6 @@ type Config struct {
 	Domain          string
 	BuildkitAddr    string
 	PackagesURL     string
-	// NamespacePrefix maps a space onto its own namespace; ignored when
-	// WorkloadNamespace names one namespace for the whole installation.
-	NamespacePrefix string
-	// SystemNamespace is where the control plane lives — and the identity of
-	// this installation, which is what keeps several donkeys on one cluster
-	// out of each other's objects.
-	SystemNamespace string
-	// WorkloadNamespace, when set, is the single namespace every app lives
-	// in; donkey neither creates nor deletes it.
-	WorkloadNamespace string
-	// IsolateSpaces fences every space with a NetworkPolicy (Kubernetes
-	// runtime only — Docker spaces are separate networks and isolated as is).
-	IsolateSpaces bool
-	// RestrictEgress adds the egress half of that fence — a space's pods reach
-	// only their own space, permitted service endpoints, telemetry and DNS, never the
-	// internet. Off by default; only meaningful with IsolateSpaces.
-	RestrictEgress bool
 	// OrchestratorURL is donkey-orchestrator's address. donkey-server
 	// forwards plans, deploys and the changes serialized with them there —
 	// see orchestrator.go. The address only, no path.
@@ -75,23 +57,11 @@ type Config struct {
 	// services; BuildKit's registry mirrors do not participate in those pulls.
 	AddonImages config.InstallAddonImages
 	// BusyboxImage is pulled by the runtime for file and volume helpers.
-	BusyboxImage string
-	// AddonImagePullSecrets names existing secrets in each workload namespace
-	// that Kubernetes should use when pulling managed service and file-helper images.
-	AddonImagePullSecrets []string
-	AddonPlugins          config.AddonPlugins
-	CommonOfferings       config.CommonOfferings
-	ServicePolicy         *servicepolicy.Policy
-	ProxyServices         config.ProxyServices
-	// Runtime names the provider in use (kubernetes or docker); the catalog
-	// hides services a plugin does not offer there.
-	Runtime string
-	// TLS carries the cert-manager issuer used for exact-host Certificates in
-	// Kubernetes. Docker's gateway issues certificates independently.
-	TLS config.InstallTLS
-	// ExternalDNS publishes optional exact-host DNSEndpoints at the gateway
-	// VIP as apps are exposed.
-	ExternalDNS config.InstallExternalDNS
+	BusyboxImage    string
+	AddonPlugins    config.AddonPlugins
+	CommonOfferings config.CommonOfferings
+	ServicePolicy   *servicepolicy.Policy
+	ProxyServices   config.ProxyServices
 
 	// SessionKey is the installation's sealing key — the server verifies
 	// the CLI tokens the gateway mints with it (the direct, port-forwarded
@@ -124,18 +94,9 @@ func FromEnv() (*Config, error) {
 			Immutable:       os.Getenv("DONKEY_REGISTRY_IMMUTABLE") == "true",
 			CAFile:          os.Getenv("DONKEY_REGISTRY_CA_FILE"),
 		},
-		Domain:            os.Getenv("DONKEY_DOMAIN"),
-		BuildkitAddr:      os.Getenv("DONKEY_BUILDKIT_ADDR"),
-		PackagesURL:       envOr("DONKEY_PACKAGES_URL", "http://donkey-packages"),
-		NamespacePrefix:   envOr("DONKEY_NAMESPACE_PREFIX", config.DefaultNamespacePrefix),
-		SystemNamespace:   envOr("DONKEY_SYSTEM_NAMESPACE", config.DefaultSystemNamespace),
-		WorkloadNamespace: os.Getenv("DONKEY_WORKLOAD_NAMESPACE"),
-		// Isolation is on by default, so only an explicit "false" opens the
-		// network — including on manifests that predate the setting.
-		IsolateSpaces: os.Getenv("DONKEY_SPACE_ISOLATION") != "false",
-		// Egress restriction is opt-in — it can cut an app off from the
-		// internet, so it is on only when the installation asked for it.
-		RestrictEgress:        os.Getenv("DONKEY_RESTRICT_EGRESS") == "true",
+		Domain:                os.Getenv("DONKEY_DOMAIN"),
+		BuildkitAddr:          os.Getenv("DONKEY_BUILDKIT_ADDR"),
+		PackagesURL:           envOr("DONKEY_PACKAGES_URL", "http://donkey-packages"),
 		OrchestratorURL:       envOr("DONKEY_ORCHESTRATOR_URL", "http://donkey-orchestrator:8087"),
 		TelemetryURL:          envOr("DONKEY_TELEMETRY_URL", "http://donkey-telemetry:9090"),
 		TelemetryOTLPEndpoint: envOr("DONKEY_TELEMETRY_OTLP_ENDPOINT", "http://donkey-telemetry:4318"),
@@ -150,18 +111,6 @@ func FromEnv() (*Config, error) {
 			Postgres: os.Getenv("DONKEY_POSTGRES_IMAGE"),
 			Redis:    os.Getenv("DONKEY_REDIS_IMAGE"),
 			RustFS:   os.Getenv("DONKEY_RUSTFS_IMAGE"),
-		},
-		AddonImagePullSecrets: splitCommaSeparated(os.Getenv("DONKEY_ADDON_IMAGE_PULL_SECRETS")),
-		TLS: config.InstallTLS{
-			Mode:        os.Getenv("DONKEY_TLS_MODE"),
-			IssuerName:  os.Getenv("DONKEY_TLS_ISSUER_NAME"),
-			IssuerKind:  os.Getenv("DONKEY_TLS_ISSUER_KIND"),
-			IssuerGroup: os.Getenv("DONKEY_TLS_ISSUER_GROUP"),
-		},
-		ExternalDNS: config.InstallExternalDNS{
-			Targets:    splitCommaSeparated(os.Getenv("DONKEY_EXTERNAL_DNS_TARGETS")),
-			RecordType: os.Getenv("DONKEY_EXTERNAL_DNS_RECORD_TYPE"),
-			TTL:        int64(envInt("DONKEY_EXTERNAL_DNS_TTL")),
 		},
 		AIModel:  envOr("DONKEY_AI_MODEL", config.DefaultAIModel),
 		Machines: config.MachineSettingsFromEnv(os.Getenv),
@@ -216,10 +165,6 @@ func FromEnv() (*Config, error) {
 			return nil, err
 		}
 		c.ServicePolicy = policy
-	}
-	c.Runtime = os.Getenv("DONKEY_RUNTIME")
-	if c.Runtime == "" {
-		c.Runtime = "kubernetes"
 	}
 	// The build environment is a map, so it travels as JSON — the same way
 	// DONKEY_PLATFORM_ADMINS does.
@@ -284,15 +229,6 @@ func FromEnv() (*Config, error) {
 	if err := config.ValidateBusyboxImage(c.BusyboxImage); err != nil {
 		return nil, err
 	}
-	if err := config.ValidateAddonImagePullSecrets(c.AddonImagePullSecrets); err != nil {
-		return nil, err
-	}
-	if err := c.TLS.Validate(); err != nil {
-		return nil, err
-	}
-	if err := c.ExternalDNS.Validate(); err != nil {
-		return nil, err
-	}
 	if err := (config.InstallBuild{BuildSettings: c.Build, RegistryMirrors: c.RegistryMirrors}).Validate(); err != nil {
 		return nil, err
 	}
@@ -316,18 +252,6 @@ func envInt(key string) int {
 		return 0
 	}
 	return n
-}
-
-func splitCommaSeparated(raw string) []string {
-	var values []string
-	seen := make(map[string]bool)
-	for value := range strings.SplitSeq(raw, ",") {
-		if value = strings.TrimSpace(value); value != "" && !seen[value] {
-			values = append(values, value)
-			seen[value] = true
-		}
-	}
-	return values
 }
 
 func envOr(key, def string) string {
