@@ -1,5 +1,5 @@
-github.com/adrianliechti/roomette v0.2.1-0.20261208211920-1cf551bfa9f8 h1:PXwLSk3GKfyBZvnnbHLLaz0E+DYmiQWTzufcdv9ecR0=
-github.com/adrianliechti/roomette v0.2.1-0.20261208211920-1cf551bfa9f8/go.mod h1:TulDyhIFIPT1ce+3IElUUVf3xy6l5M3TGD3tztxTleQ=
+github.com/adrianliechti/roomette v0.2.1-0.20261208223242-3a9f4549d825 h1:dfLNL/tTXDJrcaPspq3Wk64b6JASG3WWM+hFTJ1j5nU=
+github.com/adrianliechti/roomette v0.2.1-0.20261208223242-3a9f4549d825/go.mod h1:TulDyhIFIPT1ce+3IElUUVf3xy6l5M3TGD3tztxTleQ=
 github.com/google/btree v1.1.2 h1:xf4v41cLI2Z6FxbKm+8Bu+m8ifhj15JuZ9sa0jZCMUU=
 github.com/google/btree v1.1.2/go.mod h1:qOPhT0dTNdNzV6Z/lhRX0YXUafgPLFUh+gZMl761Gm4=
 golang.org/x/arch v0.33.0 h1:Xhs4e8nHj/CU/eFFMok2wQG3amA8430Sjdobboa4NrM=

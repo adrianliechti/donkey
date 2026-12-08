@@ -2,7 +2,7 @@ module github.com/adrianliechti/donkey/hack/vmassets
 
 go 1.27.4
 
-require github.com/adrianliechti/roomette v0.2.1-0.20261208211920-1cf551bfa9f8
+require github.com/adrianliechti/roomette v0.2.1-0.20261208223242-3a9f4549d825
 
 require (
 	github.com/google/btree v1.1.2 // indirect

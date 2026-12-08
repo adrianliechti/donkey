@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -114,6 +115,9 @@ type agentProcess struct {
 	cmd *exec.Cmd
 	// done closes once the process is gone.
 	done chan struct{}
+	// answered is set once the agent has been found listening. It is not
+	// asked again after that: see Status.
+	answered atomic.Bool
 }
 
 // Folders lists the workspace, the folder used last first.
@@ -143,12 +147,25 @@ func (w *Workspace) Folders() ([]Folder, error) {
 }
 
 // Status is the workspace right now.
+//
+// Ready is found out once for each start of the agent. A console takes the
+// agent's page away when a folder is not ready, and asks every few seconds —
+// and whether a connection is made within a second says as much about what
+// else the machine is doing as about the agent: with every core busy
+// installing packages, or with one emulated core in a browser, an agent that
+// is perfectly well would read as gone now and then, and its page be thrown
+// away with what was typed into it. An agent that does go is noticed for
+// what it is: its process ends, and the folder closes with it.
 func (w *Workspace) Status() WorkspaceStatus {
 	w.mu.Lock()
 	status := WorkspaceStatus{Open: w.open, Message: w.message}
+	agent := w.agent
 	w.mu.Unlock()
-	if status.Open != "" {
-		status.Ready = w.answering()
+	if status.Open != "" && agent != nil {
+		if !agent.answered.Load() && w.answering() {
+			agent.answered.Store(true)
+		}
+		status.Ready = agent.answered.Load()
 	}
 	folders, err := w.Folders()
 	if err != nil {

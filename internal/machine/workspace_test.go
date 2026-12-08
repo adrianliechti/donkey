@@ -119,6 +119,38 @@ func refusal(t *testing.T, err error) *Refusal {
 	return r
 }
 
+// A folder is ready once its agent has answered, and stays so while that
+// agent runs: a machine too busy to connect within the second the question
+// allows — every core installing packages, one emulated core in a browser —
+// must not have a console throw the agent's page away. The next agent is
+// asked afresh.
+func TestWorkspaceStaysReadyOnceTheAgentAnswered(t *testing.T) {
+	w := testWorkspace(t)
+	if err := w.Open(context.Background(), OpenRequest{Folder: "one", Create: true}); err != nil {
+		t.Fatal(err)
+	}
+	agentFolder(t, w)
+
+	// Nothing answers where the workspace now looks for its agent, which is
+	// what a connection that takes too long comes to.
+	answers := w.Agent
+	w.Agent = &url.URL{Scheme: "http", Host: "127.0.0.1:" + freePort(t)}
+	for range 3 {
+		if st := w.Status(); st.Open != "one" || !st.Ready {
+			t.Fatalf("an agent that answered reads as gone: %+v", st)
+		}
+	}
+
+	if err := w.Open(context.Background(), OpenRequest{Folder: "two", Create: true}); err != nil {
+		t.Fatal(err)
+	}
+	if st := w.Status(); st.Open != "two" || st.Ready {
+		t.Fatalf("a new agent is ready before it answered: %+v", st)
+	}
+	w.Agent = answers
+	agentFolder(t, w)
+}
+
 // The agent works in one folder at a time, and opening another moves it —
 // the machine around it stays as it is.
 func TestWorkspaceOpensOneFolderAtATime(t *testing.T) {
