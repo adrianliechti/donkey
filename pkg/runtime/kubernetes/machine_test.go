@@ -2,6 +2,7 @@ package kubernetes
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -398,5 +399,97 @@ func TestMachineStopRemovesItsSkills(t *testing.T) {
 		"configmaps/machine-skills", "secrets/machine-config", "secrets/registry-auth"}
 	if strings.Join(removed, " ") != strings.Join(want, " ") {
 		t.Fatalf("a stop removed %v, want %v", removed, want)
+	}
+}
+
+// A machine that runs in its owner's browser has no pod. The cluster holds
+// its model token, in the Secret a container machine has too — for as long
+// as its page keeps saying it is there, and for one browser at a time.
+func TestBrowserMachineModelToken(t *testing.T) {
+	const ai = "http://donkey-ai.donkey-system.svc/v1"
+	held := func(token string, until time.Time) *corev1.Secret {
+		secret := machineSecret(testMachine, ai, token, stamped(manifests.MachineLabels(testMachine, manifests.RoleMachineConfig)))
+		secret.Data[rt.MachineAIExpiresKey] = []byte(until.UTC().Format(time.RFC3339))
+		return secret
+	}
+	ctx := context.Background()
+	soon := time.Now().Add(10 * time.Minute)
+	runtime := func(objs ...kruntime.Object) (*Runtime, *dynamicfake.FakeDynamicClient) {
+		dynamic := dynamicfake.NewSimpleDynamicClient(kruntime.NewScheme())
+		return NewRuntime(&Client{Clientset: fake.NewClientset(objs...), Dynamic: dynamic}, Options{
+			Placement:       manifests.Placement{NamespacePrefix: "donkey-"},
+			SystemNamespace: "donkey-system",
+		}), dynamic
+	}
+	deleted := func(dynamic *dynamicfake.FakeDynamicClient) bool {
+		for _, action := range dynamic.Actions() {
+			if _, ok := action.(k8stesting.DeleteCollectionAction); ok && action.GetResource().Resource == "secrets" {
+				return true
+			}
+		}
+		return false
+	}
+
+	// donkey-ai honours the token while it counts, and not a moment longer:
+	// a page that went away without saying so takes it along.
+	r, _ := runtime(held("dkm_current", soon))
+	if tokens, err := r.AIProxyTokens(ctx); err != nil || len(tokens) != 1 || tokens[0] != "dkm_current" {
+		t.Fatalf("tokens = %v, %v", tokens, err)
+	}
+	r, _ = runtime(held("dkm_gone", time.Now().Add(-time.Second)))
+	if tokens, err := r.AIProxyTokens(ctx); err != nil || len(tokens) != 0 {
+		t.Fatalf("a token past its time is still honoured: %v, %v", tokens, err)
+	}
+
+	// The same machine started in another browser since: the first is told
+	// so, and takes nothing from the second by going away.
+	r, dynamic := runtime(held("dkm_current", soon))
+	machines := r.BrowserMachines()
+	if err := machines.Renew(ctx, testMachine, "dkm_earlier", soon); !errors.Is(err, rt.ErrMachineSuperseded) {
+		t.Fatalf("renewing a superseded token: %v", err)
+	}
+	if err := machines.Withdraw(ctx, testMachine, "dkm_earlier"); err != nil || deleted(dynamic) {
+		t.Fatalf("withdrawing a superseded token: %v, removed the current one = %v", err, deleted(dynamic))
+	}
+	if err := machines.Withdraw(ctx, testMachine, "dkm_current"); err != nil || !deleted(dynamic) {
+		t.Fatalf("withdrawing one's own: %v, removed = %v", err, deleted(dynamic))
+	}
+	// One that ran out holds nobody up.
+	r, dynamic = runtime(held("dkm_gone", time.Now().Add(-time.Second)))
+	if err := r.BrowserMachines().Withdraw(ctx, testMachine, "dkm_next"); err != nil || !deleted(dynamic) {
+		t.Fatalf("clearing away a token past its time: %v, removed = %v", err, deleted(dynamic))
+	}
+
+	for _, call := range []error{
+		machines.Admit(ctx, "not-a-machine", "dkm_x", soon),
+		machines.Renew(ctx, "kube-system", "dkm_x", soon),
+		machines.Withdraw(ctx, "", "dkm_x"),
+	} {
+		if call == nil {
+			t.Error("a name that is no machine's was taken")
+		}
+	}
+
+	// What is applied for one: the Secret, and nothing that runs.
+	objs := manifests.BrowserMachineObjects(manifests.MachineInput{
+		ID: testMachine, Namespace: testMachineSpace, SystemNamespace: "donkey-system", ObjectName: testMachine,
+		Env: map[string]string{rt.MachineAIKey: "dkm_x", "OPENAI_BASE_URL": ai, rt.MachineAIExpiresKey: soon.UTC().Format(time.RFC3339)},
+	})
+	var kinds []string
+	for _, obj := range objs {
+		switch o := obj.(type) {
+		case *corev1.Namespace:
+			kinds = append(kinds, "Namespace")
+		case *corev1.Secret:
+			kinds = append(kinds, "Secret")
+			if o.Name != manifests.MachineEnvSecretName(testMachine) || o.Labels[manifests.LabelRole] != manifests.RoleMachineConfig || o.Labels[manifests.LabelMachine] != testMachine {
+				t.Errorf("secret = %s %v", o.Name, o.Labels)
+			}
+		default:
+			kinds = append(kinds, fmt.Sprintf("%T", obj))
+		}
+	}
+	if strings.Join(kinds, " ") != "Namespace Secret" {
+		t.Errorf("objects = %v", kinds)
 	}
 }

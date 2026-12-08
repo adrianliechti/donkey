@@ -47,6 +47,18 @@ type Guard struct {
 	Used func()
 	// Reserved are loopback ports the door keeps to itself (the model relay).
 	Reserved []string
+	// Local is set for a machine that runs in its owner's browser
+	// (machines.kind: browser), and is the origin its requests name:
+	// http://localhost:8080. Such a machine is on no network. What reaches
+	// the door was sent by a page of the machine's own address, through that
+	// address's service worker, which writes this origin on it — a page of
+	// another site has no way to send anything through it but a window, and
+	// a form only for a page of this address. So there is no gateway whose
+	// credential could be asked for, and the door does the one thing the
+	// gateway does for a machine's pages besides: it says who may show them
+	// in a frame — the machine itself and Frames, the console's origin.
+	Local  string
+	Frames string
 }
 
 // PortPrefix is where the machine's other loopback ports answer, on the
@@ -82,7 +94,7 @@ func (g *Guard) Handler() http.Handler {
 			g.Control.ServeHTTP(w, r)
 			return
 		}
-		if g.Token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get(config.MachineGuardHeader)), []byte(g.Token)) != 1 {
+		if g.Local == "" && (g.Token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get(config.MachineGuardHeader)), []byte(g.Token)) != 1) {
 			http.Error(w, "This machine only answers through its donkey address.", http.StatusForbidden)
 			return
 		}
@@ -166,6 +178,9 @@ func (g *Guard) proxy(upstream *url.URL, prefix string) *httputil.ReverseProxy {
 			if location := res.Header.Get("Location"); location != "" {
 				res.Header.Set("Location", g.publicLocation(location, prefix))
 			}
+			if g.Local != "" {
+				g.allowFrames(res.Header)
+			}
 			if prefix != "" {
 				scopeCookies(res, prefix)
 			}
@@ -236,8 +251,25 @@ func scopeCookies(res *http.Response, prefix string) {
 }
 
 func (g *Guard) ownOrigin(origin string) bool {
+	if g.Local != "" && origin == g.Local {
+		return true
+	}
 	u, err := url.Parse(origin)
 	return err == nil && u.Scheme == "https" && strings.EqualFold(u.Host, g.Host)
+}
+
+// allowFrames lets the machine itself and the console show a page of the
+// machine in a frame, and nothing else — what the gateway says for a
+// container machine (its allowConsoleFrame), said here where no gateway
+// stands between the page and the machine. Added, not set: a policy the
+// page sent itself keeps applying next to this one.
+func (g *Guard) allowFrames(header http.Header) {
+	header.Del("X-Frame-Options")
+	policy := "frame-ancestors 'self'"
+	if g.Frames != "" {
+		policy += " " + g.Frames
+	}
+	header.Add("Content-Security-Policy", policy)
 }
 
 // health says the door is up. It is the one answer given without a

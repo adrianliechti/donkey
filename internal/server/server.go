@@ -64,6 +64,12 @@ type Server struct {
 	// with its disk — so a list that has not changed is not written again
 	// every time the console asks for it (see rememberMachineFolders).
 	machineFolders sync.Map
+	// browserImages is the disk image of machines that run in browsers, and
+	// browserConns how many connections each of them has open through this
+	// process (see machine_browser_image.go, machine_browser_net.go).
+	browserImageOnce sync.Once
+	browserImages    *browserImageStore
+	browserConns     sync.Map
 	// system and nodes are what the runtime last said about the control
 	// plane and its machines, kept for a moment (see system.go).
 	system briefly[SystemResponse]
@@ -258,6 +264,10 @@ func (s *Server) routes() http.Handler {
 	// Its folders are the machine's to answer for; this process only asks.
 	mux.Handle("GET /v1/machine/workspace", s.auth(s.handleMachineWorkspace))
 	mux.Handle("POST /v1/machine/workspace", s.auth(s.handleOpenMachineFolder))
+	// Where machines run in browsers, the gateway leads the machines' own
+	// address here: the page that runs one, its disk image and the relay for
+	// its connections (machine_browser.go).
+	mux.Handle(config.BrowserMachineRoute+"/", s.auth(s.handleBrowserMachine))
 	mux.Handle("GET /v1/doctor", s.auth(s.handleDoctor))
 	// What donkey runs on and donkey itself, as the runtime describes them.
 	mux.Handle("GET /v1/system", s.auth(s.handleSystem))

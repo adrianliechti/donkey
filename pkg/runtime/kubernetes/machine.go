@@ -441,6 +441,9 @@ func (r *Runtime) AIProxyTokens(ctx context.Context) ([]string, error) {
 				manifests.MachineLabels(id, manifests.RoleMachineConfig)) != nil {
 			continue
 		}
+		if !rt.MachineAIAdmitted(string(secret.Data[rt.MachineAIExpiresKey]), time.Now()) {
+			continue
+		}
 		if token := secret.Data[rt.MachineAIKey]; len(token) > 0 && string(secret.Data["OPENAI_BASE_URL"]) == r.aiProxyURL() {
 			tokens = append(tokens, string(token))
 		}

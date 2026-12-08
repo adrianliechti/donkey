@@ -104,6 +104,7 @@ func donkeyGatewayDeployment(in SystemInput) *appsv1.Deployment {
 		// outside keep per-host callbacks.
 		{Name: "DONKEY_DOMAIN", Value: in.Domain},
 		{Name: "DONKEY_SERVER_HOST", Value: in.ServerHost()},
+		{Name: "DONKEY_MACHINE_KIND", Value: in.Machines.Kind},
 		// Where the gateway obtains certificates. In cert-manager mode it reads
 		// the generated TLS Secrets in the system namespace.
 		{Name: "DONKEY_TLS_MODE", Value: in.TLS.EffectiveMode()},

@@ -200,3 +200,95 @@ func TestMachineFolderNames(t *testing.T) {
 		}
 	}
 }
+
+// Machines that run in their owners' browsers take a disk image instead of a
+// container image, and none of the settings that are a container's: one that
+// would quietly do nothing is refused.
+func TestBrowserMachineSettings(t *testing.T) {
+	on := MachineSettings{Kind: MachineKindBrowser, Image: "/images/machine.erofs.zst"}
+	if err := on.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if !on.Enabled() || !on.Browser() || on.KindName() != MachineKindBrowser {
+		t.Fatalf("settings = %+v", on)
+	}
+	if (MachineSettings{Image: "machine:1"}).Browser() || (MachineSettings{Image: "machine:1"}).KindName() != MachineKindContainer {
+		t.Error("machines run in browsers without the installation saying so")
+	}
+	// The tab pays for the memory, and a WebAssembly guest has a ceiling.
+	if on.MemoryLimit() != DefaultBrowserMachineMemory || on.BrowserMemoryMiB() != 2048 {
+		t.Errorf("memory = %s, %d MiB", on.MemoryLimit(), on.BrowserMemoryMiB())
+	}
+	if on.BrowserStorageBytes() != 10<<30 {
+		t.Errorf("storage = %d", on.BrowserStorageBytes())
+	}
+	for _, ok := range []MachineSettings{
+		{Kind: MachineKindBrowser, Image: "https://downloads.example.com/donkey/machine.erofs.zst"},
+		{Kind: MachineKindBrowser, Image: "http://files.internal/machine.erofs"},
+		{Kind: MachineKindBrowser, Image: "/images/machine.erofs", Memory: "3968Mi", Storage: "40Gi", Egress: "open"},
+		{Kind: MachineKindBrowser, Image: "/images/machine.erofs", Memory: "512Mi"},
+		{Kind: MachineKindContainer, Image: "machine:1"},
+	} {
+		if err := ok.Validate(); err != nil {
+			t.Errorf("%+v: %v", ok, err)
+		}
+	}
+	for name, bad := range map[string]MachineSettings{
+		"a kind there is none of":  {Kind: "vm", Image: "machine:1"},
+		"a kind without an image":  {Kind: MachineKindBrowser},
+		"a container image":        {Kind: MachineKindBrowser, Image: "ghcr.io/acme/donkey-machine:1"},
+		"a relative path":          {Kind: MachineKindBrowser, Image: "images/machine.erofs"},
+		"another scheme":           {Kind: MachineKindBrowser, Image: "oci://ghcr.io/acme/machine-disk:1"},
+		"a disk image, containers": {Image: "/images/machine.erofs"},
+		"too much memory":          {Kind: MachineKindBrowser, Image: "/m.erofs", Memory: "4Gi"},
+		"too little memory":        {Kind: MachineKindBrowser, Image: "/m.erofs", Memory: "256Mi"},
+		"cpu":                      {Kind: MachineKindBrowser, Image: "/m.erofs", CPU: "2"},
+		"storage class":            {Kind: MachineKindBrowser, Image: "/m.erofs", StorageClass: "fast"},
+		"idle":                     {Kind: MachineKindBrowser, Image: "/m.erofs", Idle: "2h"},
+		"skills":                   {Kind: MachineKindBrowser, Image: "/m.erofs", SkillsConfigMap: "company-skills"},
+		"skills directory":         {Kind: MachineKindBrowser, Image: "/m.erofs", SkillsDir: "/srv/skills"},
+	} {
+		if err := bad.Validate(); err == nil {
+			t.Errorf("%s: accepted %+v", name, bad)
+		}
+	}
+	// What the installer writes is what the control plane reads.
+	full := MachineSettings{Kind: MachineKindBrowser, Image: "https://example.com/machine.erofs.zst", Storage: "20Gi", Memory: "3Gi", Egress: "open"}
+	env := full.Env()
+	if got := MachineSettingsFromEnv(func(key string) string { return env[key] }); got != full {
+		t.Fatalf("round trip = %+v, want %+v", got, full)
+	}
+	// donkey-server hands the image out. A Docker host's folder is mounted
+	// into it; a pod has no such folder, so a cluster names an address.
+	file := MachineSettings{Kind: MachineKindBrowser, Image: "/srv/donkey/images/machine.erofs.zst"}
+	address := MachineSettings{Kind: MachineKindBrowser, Image: "https://example.com/machine.erofs.zst"}
+	for _, tc := range []struct {
+		runtime string
+		m       MachineSettings
+		ok      bool
+	}{
+		{"docker", file, true},
+		{"docker", address, true},
+		{"kubernetes", address, true},
+		{"kubernetes", file, false},
+		{"docker", MachineSettings{Kind: MachineKindBrowser, Image: "/machine.erofs.zst"}, false},
+	} {
+		if err := tc.m.ValidateRuntime(tc.runtime); (err == nil) != tc.ok {
+			t.Errorf("%s %+v: %v", tc.runtime, tc.m, err)
+		}
+	}
+	if image, dir := DockerBrowserMachineImage(file); image != DockerBrowserMachineImages+"/machine.erofs.zst" || dir != "/srv/donkey/images" {
+		t.Errorf("a file on the host: served from %q, mounted from %q", image, dir)
+	}
+	if image, dir := DockerBrowserMachineImage(address); image != address.Image || dir != "" {
+		t.Errorf("an address: %q, mounted from %q", image, dir)
+	}
+	if image, dir := DockerBrowserMachineImage(MachineSettings{Image: "machine:1"}); image != "machine:1" || dir != "" {
+		t.Errorf("a container image: %q, mounted from %q", image, dir)
+	}
+	// The machines' address has one page that runs a machine, under a path
+	// nothing a machine serves is expected at.
+	if !strings.HasPrefix(BrowserMachineWorker, BrowserMachineAssets) || !strings.HasPrefix(BrowserMachineAssets, "/.donkey/") || !strings.HasSuffix(BrowserMachineAssets, "/") {
+		t.Errorf("assets at %q, worker at %q", BrowserMachineAssets, BrowserMachineWorker)
+	}
+}

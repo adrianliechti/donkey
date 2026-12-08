@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Machine</title>
+<link rel="stylesheet" href="/.donkey/vm/machine.css">
+<script type="module" src="/.donkey/vm/machine.js"></script>
+</head>
+<body>
+<!-- Shown when the page is opened on its own. In the console only the
+     machine's own interface is: the console has the rest. -->
+<header id="bar" hidden>
+  <strong>Machine</strong>
+  <span id="state" class="state"></span>
+  <span id="note" class="note"></span>
+  <span class="grow"></span>
+  <select id="folders" hidden aria-label="Folder"></select>
+  <button id="open" hidden>Open</button>
+  <input id="name" hidden placeholder="new-folder" size="14" aria-label="New folder">
+  <button id="create" hidden>New</button>
+  <button id="start" hidden>Start</button>
+  <button id="stop" hidden>Stop</button>
+  <button id="delete" hidden class="quiet">Delete</button>
+</header>
+<main>
+  <iframe id="agent" title="The machine's coding agent" hidden></iframe>
+  <section id="idle">
+    <p id="message"></p>
+    <progress id="progress" hidden></progress>
+    <details id="log" hidden>
+      <summary>What the machine printed</summary>
+      <pre id="output"></pre>
+    </details>
+  </section>
+</main>
+</body>
+</html>

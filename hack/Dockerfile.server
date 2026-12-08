@@ -8,6 +8,17 @@ RUN npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
+# What a browser runs a machine with (machines.kind: browser): roomette's
+# browser SDK, its kernel and its guest CPU, all WebAssembly and the same for
+# every platform. A module of its own generates them, so the emulator stays
+# out of donkey's dependencies; the server only embeds the output.
+FROM --platform=$BUILDPLATFORM golang:1-bookworm AS vm
+WORKDIR /src/hack/vmassets
+COPY hack/vmassets/ ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go run . -out /out/roomette
+
 FROM golang:1-bookworm AS build
 RUN apt-get update \
     && apt-get install -y --no-install-recommends g++ \
@@ -19,6 +30,7 @@ COPY pkg/addons/go.mod pkg/addons/go.sum ./pkg/addons/
 RUN go mod download
 COPY . .
 COPY --from=web /web/dist ./web/dist
+COPY --from=vm /out/roomette ./internal/browservm/roomette
 ARG VERSION=dev
 RUN CGO_ENABLED=1 go build \
     -ldflags "-X github.com/adrianliechti/donkey/internal/server.Version=${VERSION}" \

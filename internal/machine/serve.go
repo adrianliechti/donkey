@@ -97,6 +97,20 @@ func Serve(ctx context.Context, opts Options) error {
 	if token == "" || host == "" {
 		return fmt.Errorf("this command is a machine's entry point: it needs the environment donkey starts a machine with (DONKEY_MACHINE_GUARD_TOKEN, DONKEY_MACHINE_HOST)")
 	}
+	// A machine in a browser has no network. Its way out comes first: the
+	// CLI is connected and a folder's source fetched through it like
+	// everything else.
+	var reserved []string
+	browser := opts.Getenv("DONKEY_MACHINE_KIND") == config.MachineKindBrowser
+	if browser {
+		egress, err := startEgress(opts)
+		if err != nil {
+			return err
+		}
+		defer egress.Close()
+		_, port, _ := net.SplitHostPort(egress.Addr)
+		reserved = append(reserved, port)
+	}
 	if err := prepare(opts); err != nil {
 		return err
 	}
@@ -114,6 +128,14 @@ func Serve(ctx context.Context, opts Options) error {
 		Token: token, Host: host, Upstream: upstream,
 		ControlToken: opts.Getenv("DONKEY_MACHINE_CONTROL_TOKEN"),
 		Used:         activity.Mark,
+		Reserved:     reserved,
+	}
+	if browser {
+		// The page's service worker is the only way to the door, and names
+		// the door's own loopback address on what it sends.
+		_, port, _ := net.SplitHostPort(opts.Listen)
+		guard.Local = "http://localhost:" + port
+		guard.Frames = opts.Getenv("DONKEY_MACHINE_CONSOLE")
 	}
 	replace := map[string]string{}
 	if idle > 0 {

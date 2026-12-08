@@ -308,6 +308,74 @@ func TestKubernetesCertManagerAndExternalDNSRenderDirectGateway(t *testing.T) {
 	}
 }
 
+// Machines that run in browsers take their disk image from donkey-server. On
+// Docker the image is a file on the host: the folder it is in is mounted into
+// the server, read-only, and the server is told the path it has there. The
+// orchestrator hands out no images and gets no such mount; an image named by
+// an address needs none at all.
+func TestDockerRenderServesTheBrowserMachineImage(t *testing.T) {
+	settings := func(image string) *config.InstallFile {
+		return &config.InstallFile{
+			Runtime: "docker",
+			Image:   "ghcr.io/example/donkey-server:test",
+			Domain:  "apps.localhost",
+			TLS:     config.InstallTLS{Mode: "ca"},
+			Auth:    config.InstallAuth{Issuer: "https://id.example.com", ClientID: "donkey", ClientSecret: "secret"},
+			AI:      config.InstallAI{BaseURL: "https://api.openai.com/v1", Model: "gpt-6.1-sol", APIKey: "key"},
+			Machines: config.MachineSettings{
+				Kind: config.MachineKindBrowser, Image: image,
+			},
+		}
+	}
+	render := func(image string) composeFile {
+		t.Helper()
+		files, err := renderDockerBundle(settings(image))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var typed composeFile
+		if err := yaml.Unmarshal(files["compose.yaml"].Data, &typed); err != nil {
+			t.Fatal(err)
+		}
+		return typed
+	}
+	const mounted = "/srv/donkey/machine:" + config.DockerBrowserMachineImages + ":ro"
+
+	onHost := render("/srv/donkey/machine/machine.erofs.zst")
+	server := onHost.Services["server"]
+	if got := server.Environment["DONKEY_MACHINE_KIND"]; got != config.MachineKindBrowser {
+		t.Errorf("server machine kind = %q", got)
+	}
+	if got, want := server.Environment["DONKEY_MACHINE_IMAGE"], config.DockerBrowserMachineImages+"/machine.erofs.zst"; got != want {
+		t.Errorf("server is told the image is at %q, want %q", got, want)
+	}
+	if !slices.Contains(server.Volumes, mounted) {
+		t.Errorf("server volumes %v do not hold the image folder", server.Volumes)
+	}
+	if slices.Contains(onHost.Services["orchestrator"].Volumes, mounted) {
+		t.Error("the orchestrator mounts the machine image folder")
+	}
+	if got := onHost.Services["gateway"].Environment["DONKEY_MACHINE_KIND"]; got != config.MachineKindBrowser {
+		t.Errorf("gateway machine kind = %q", got)
+	}
+
+	const address = "https://files.example.com/donkey/machine.erofs.zst"
+	remote := render(address)
+	if got := remote.Services["server"].Environment["DONKEY_MACHINE_IMAGE"]; got != address {
+		t.Errorf("server is told the image is at %q", got)
+	}
+	for _, volume := range remote.Services["server"].Volumes {
+		if strings.Contains(volume, config.DockerBrowserMachineImages) {
+			t.Errorf("an image named by an address mounts %q", volume)
+		}
+	}
+
+	// A file directly under / would mount the whole host.
+	if _, err := renderDockerBundle(settings("/machine.erofs")); err == nil {
+		t.Error("rendered an image whose folder is the root of the host")
+	}
+}
+
 func TestDockerRenderMatchesRuntimeTopologyWithoutSecrets(t *testing.T) {
 	settings := &config.InstallFile{
 		Runtime: "docker",

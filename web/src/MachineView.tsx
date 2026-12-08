@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Navigate } from '@tanstack/react-router'
 import { Menu, MenuButton, MenuItem, MenuItems } from '@headlessui/react'
 import {
@@ -23,6 +23,7 @@ import { errText } from './format'
 import { useNow } from './hooks'
 import { MachineDialog } from './MachineFolders'
 import { clearHandedToMachine, handedToMachine, idleText } from './machineOpen'
+import { currentBrowserMachine } from './browserMachine'
 
 type Confirm = 'restart' | 'stop' | 'delete'
 
@@ -57,6 +58,13 @@ type Pending = {
  * origin from the console's, so nothing running in a machine can reach this
  * page or the session behind it; the gateway lets only the machine's owner
  * through, and only the console frame it.
+ *
+ * Where an installation's machines run in their owners' browsers
+ * (Machine.kind), all of this is the same to the page: the machine's calls
+ * are answered by this browser instead of the server (browserMachine.ts),
+ * and the agent still answers at the machine's address. What differs is
+ * said where it matters — the machine lives in this tab, and its disk in
+ * this browser.
  */
 export function MachineView() {
   const {
@@ -85,6 +93,15 @@ export function MachineView() {
   const arrived = useRef(handedToMachine() !== null)
   useEffect(() => clearHandedToMachine(), [])
   const now = useNow(60_000)
+
+  // A machine of this browser's says when it changes: one that came up, or
+  // went away by itself, is not waited for.
+  const here = machine?.kind === 'browser'
+  const client = useQueryClient()
+  useEffect(() => {
+    if (!here) return
+    return currentBrowserMachine()?.subscribe(() => void client.invalidateQueries({ queryKey: machineQuery.queryKey }))
+  }, [here, client])
 
   // A start answers only once the runtime has taken the machine — which on a
   // first start includes fetching its image — so the page says "starting"
@@ -260,6 +277,7 @@ export function MachineView() {
         <ConfirmDialog
           action={confirm}
           folder={agent}
+          here={here}
           onCancel={() => setConfirm(null)}
           onConfirm={() => run(confirm)}
         />
@@ -380,7 +398,9 @@ export function MachineView() {
             <Mono>{opening}</Mono> opens as soon as it is up.
           </span>
         )}
-        The first start fetches the machine image, which can take a few minutes.
+        {here
+          ? 'The first start fetches the machine image into this browser, which can take a few minutes. It is kept for the next.'
+          : 'The first start fetches the machine image, which can take a few minutes.'}
         {machine.message && <span className="mt-2 block font-mono text-xs break-words">{machine.message}</span>}
       </Waiting>
     )
@@ -425,7 +445,9 @@ export function MachineView() {
         {state === 'absent' && 'It could not be made. Opening a folder tries again.'}
         {state === 'stopped' && (
           <>
-            Its disk is kept, and opening a folder starts it.
+            {here
+              ? 'Its disk is kept in this browser, and opening a folder starts it. It runs in this tab, so closing or reloading the console stops it.'
+              : 'Its disk is kept, and opening a folder starts it.'}
             {machine.idleMinutes
               ? ` A machine stops by itself when it goes unused for ${idleText(machine.idleMinutes)}.`
               : ''}
@@ -579,19 +601,27 @@ const confirmText: Record<Confirm, { title: string; body: string; action: string
   },
 }
 
+// A machine in this browser has its disk here and nowhere else, and nothing
+// stops it but its tab.
+const deleteHereText =
+  'Removes the machine and its disk from this browser: your home, your folders and everything you installed. This cannot be undone — there is no other copy.'
+
 function ConfirmDialog({
   action,
   folder,
+  here = false,
   onCancel,
   onConfirm,
 }: {
   action: Confirm
   /** The folder that is open, which a restart comes back to. */
   folder: string | null
+  /** The machine runs in this browser. */
+  here?: boolean
   onCancel: () => void
   onConfirm: () => void
 }) {
-  const text = confirmText[action]
+  const text = action === 'delete' && here ? { ...confirmText.delete, body: deleteHereText } : confirmText[action]
   return (
     <Modal onClose={onCancel} size="sm">
       <ModalHeader title={text.title} onClose={onCancel} />

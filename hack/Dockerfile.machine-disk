@@ -1,0 +1,95 @@
+# syntax=docker/dockerfile:1
+# check=skip=FromPlatformFlagConstDisallowed
+
+# donkey-machine-disk: the disk image of machines that run in their owners'
+# browsers (machines.kind: browser) — machine.erofs.zst, the read-only root
+# such a machine boots. donkey-server hands it to browsers, which keep it:
+#
+#   machines:
+#     kind: browser
+#     image: https://downloads.example.com/donkey/machine.erofs.zst
+#
+# It is the machine image itself, as a disk: everything hack/Dockerfile.machine
+# puts into a container machine — the toolchains, the Wingman agent — with the
+# donkey CLI of this source tree, and the little that makes a root file system
+# boot under roomette's kernel instead of starting as a container. So a
+# machine is the same in a browser as in a container, and there is one list
+# of toolchains to keep.
+#
+# The emulator's guest is arm64, whatever the browser runs on, so this takes
+# the arm64 variant of the machine image. Nothing of it is run here — files
+# are copied onto it, and the image is made by a tool of the builder's own
+# architecture — so the build needs no emulation:
+#
+#   task machine-disk            # → bin/machine-disk/machine.erofs.zst
+#
+# MACHINE_IMAGE is the machine image to make the disk from; build and push
+# your own (task publish:machine) to change what is in it.
+
+ARG MACHINE_IMAGE=ghcr.io/adrianliechti/donkey-machine:latest
+ARG GO_IMAGE=golang:1-bookworm
+ARG TOOLS_IMAGE=debian:trixie-slim
+
+# The donkey CLI is the machine's entry point, and has to be this tree's: it
+# is what knows how to run in a browser. Static, cross-compiled.
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
+ARG VERSION=dev
+ENV CGO_ENABLED=0 GOOS=linux GOARCH=arm64
+WORKDIR /src
+COPY go.mod go.sum ./
+# The public addon API is its own module, resolved through a replace directive.
+COPY pkg/addons/go.mod pkg/addons/go.sum ./pkg/addons/
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY . .
+# The CLI links the package that embeds the console; it never serves it, so
+# an empty folder stands in for the build that donkey-server's image runs.
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p web/dist && touch web/dist/.gitkeep \
+    && go build -trimpath \
+      -ldflags "-s -w -X github.com/adrianliechti/donkey/internal/cli.version=${VERSION}" \
+      -o /out/donkey ./cmd/donkey
+
+FROM --platform=linux/arm64 ${MACHINE_IMAGE} AS rootfs
+ARG VERSION=dev
+COPY --from=build --chmod=0755 /out/donkey /usr/local/bin/donkey
+# roomette's /init starts this in place of an init system.
+COPY --chmod=0755 hack/machine-disk/kw-init /usr/local/sbin/kw-init
+# The name the machine's changes are kept under on its disk, and the build
+# they were last used with: a newer image is noted as an update.
+COPY <<EOF /usr/lib/kw-distro
+donkey
+EOF
+COPY <<EOF /usr/lib/kw-image
+donkey-machine-${VERSION}
+EOF
+# A container gets these from its runtime (config.MachineHostname).
+COPY <<EOF /etc/hostname
+donkey
+EOF
+COPY <<EOF /etc/hosts
+127.0.0.1	localhost
+127.0.1.1	donkey
+::1	localhost ip6-localhost ip6-loopback
+EOF
+
+# The image: the root as the guest's kernel mounts it, labelled the way
+# roomette looks for it, then compressed for the way to the browser. The
+# kernel reads it uncompressed; zstd is undone by the browser as it stores
+# the image. Browsers unpack a window of 8 MiB at most, which is what levels
+# up to 19 use — not --ultra, not --long.
+FROM ${TOOLS_IMAGE} AS erofs
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends erofs-utils zstd \
+    && rm -rf /var/lib/apt/lists/*
+ARG SOURCE_DATE_EPOCH
+ARG ZSTD_LEVEL=19
+RUN --mount=type=bind,from=rootfs,target=/rootfs \
+    mkdir /out \
+    && mkfs.erofs --quiet -b4096 -Lkwroot ${SOURCE_DATE_EPOCH:+-T$SOURCE_DATE_EPOCH} \
+        -U00000000-0000-0000-0000-000000000000 /machine.erofs /rootfs \
+    && fsck.erofs /machine.erofs \
+    && zstd -q -T0 -${ZSTD_LEVEL} --rm /machine.erofs -o /out/machine.erofs.zst
+
+FROM scratch AS image
+COPY --from=erofs /out/machine.erofs.zst /

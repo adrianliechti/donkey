@@ -221,6 +221,17 @@ func MachineHomeObjects(in MachineInput) []runtime.Object {
 	return append(objs, MachinePolicy(in.Namespace, in.SystemNamespace, in.RestrictEgress))
 }
 
+// BrowserMachineObjects is all the cluster holds for a machine that runs in
+// its owner's browser: the namespace machines live in, and the Secret
+// donkey-ai reads the machine's model token from. No pod ever mounts it.
+func BrowserMachineObjects(in MachineInput) []runtime.Object {
+	var objs []runtime.Object
+	if !in.SharedNamespace {
+		objs = append(objs, MachineNamespace(in.Namespace))
+	}
+	return append(objs, machineEnvSecret(in))
+}
+
 // MachineObjects renders one machine in apply order: what the pod needs
 // first, the route that makes it reachable last. Nothing here is a
 // certificate or a DNS record: machines answer on one address the

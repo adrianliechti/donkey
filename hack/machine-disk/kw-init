@@ -1,0 +1,58 @@
+#!/bin/bash
+# The first program of a donkey machine that runs in its owner's browser
+# (machines.kind: browser), where roomette's kernel boots this image as a
+# virtual machine: /init of its initramfs has mounted the image, laid the
+# machine's disk over it — so that what is installed or changed anywhere
+# stays — and starts this in place of an init system.
+#
+# It does what the container runtime does for a container machine: it sets
+# the environment of the image (hack/Dockerfile.machine's ENV, which a
+# virtual machine has no notion of), becomes the machine's user and runs the
+# front door. The machine's own environment — its owner's sign-in, the
+# addresses of the control plane — is a file the page that boots the machine
+# puts there for this boot: /etc/donkey/machine.json.
+set -u
+bb=/run/kw-lower/bin/busybox
+off() {
+    trap - EXIT TERM INT
+    cd /
+    # Leaves the disk clean: everything is stopped and written first.
+    /usr/lib/kw/shutdown
+    exec "$bb" poweroff -f
+}
+trap 'echo "donkey machine: the machine could not be set up" >&2; off' EXIT
+
+# What a distribution expects of a booted system: ptys, shared memory, the
+# hostname, the loopback.
+/usr/lib/kw/rc
+
+if ! grep -qx upper=data /run/kw-base; then
+    echo "donkey machine: this machine has no disk of its own — nothing it writes would be kept:" >&2
+    cat /run/kw-base >&2
+fi
+cat /run/kw-overlay.msg 2>/dev/null >&2
+
+install -d -o dev -g dev -m 750 /data/home /data/workspace
+install -d -o dev -g dev -m 700 /run/user/1000
+
+# The image's environment. Keep in step with hack/Dockerfile.machine.
+export HOME=/data/home USER=dev LOGNAME=dev SHELL=/bin/bash LANG=C.UTF-8 EDITOR=nano
+export NPM_CONFIG_PREFIX=/data/home/.local GOPATH=/data/home/go XDG_RUNTIME_DIR=/run/user/1000
+export PATH=/data/home/.local/bin:/data/home/go/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export TERM=xterm-256color
+
+# The page opens a stream to this port to have the machine shut down
+# (config.BrowserMachineStopPort).
+kwbox vsock listen -d 4101 -- /bin/sh -c 'kill -TERM 1'
+
+cd /data
+setpriv --reuid=dev --regid=dev --init-groups -- \
+    /usr/local/bin/donkey machine serve --env /etc/donkey/machine.json &
+door=$!
+# Asked to stop: the door gets to close what it has open, and the agent to
+# finish what it is writing.
+trap 'kill -TERM "$door" 2>/dev/null' TERM INT
+while kill -0 "$door" 2>/dev/null; do
+    wait "$door"
+done
+off

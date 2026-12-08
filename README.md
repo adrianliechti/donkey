@@ -1326,6 +1326,117 @@ instead of Wingman, as long as it serves on the loopback
 (`--upstream http://127.0.0.1:<port>`). The command is started in the folder
 that is opened, and ended and started again in the next one.
 
+**Machines in the browser.** An installation can run its machines in their
+owners' browsers instead of in containers:
+
+```yaml
+machines:
+  kind: browser        # default: container
+  image: https://downloads.example.com/donkey/machine.erofs.zst
+  # image: /srv/donkey/machine/machine.erofs.zst   # on Docker: a file on the host
+  memory: 2Gi          # of the emulated machine: 512Mi to 3968Mi
+  storage: 10Gi        # the most its disk may grow to in the browser
+  egress: restricted   # or open — read below, it is not the same promise
+```
+
+It is the same machine — the same toolchains, the same agent, the same
+`donkey` CLI behind the same front door, at the same address — run by an
+emulator ([roomette](https://github.com/adrianliechti/roomette), WebAssembly)
+in the owner's tab: an arm64 Linux whose disk is a file in the browser's own
+storage. The installation spends no CPU, no memory and no volume on it. What
+is left for `donkey-server` is to hand out the page, the emulator and the
+disk image, to say who may run a machine and with which model token, and to
+make the machine's network connections — a page cannot open one itself.
+
+```
+ browser tab (the console)                          donkey-gateway ──▶ donkey-server
+ ┌──────────────────────────────────────────┐          signs you in      · the page, the emulator,
+ │ hidden frame: machine.<domain>/.donkey/vm/ │◀──────────────────────────  the disk image
+ │   emulator ── your machine               │                            · who may run, model token
+ │     front door :8080 ─ agent             │── one WebSocket per ─────▶ · dials for the machine:
+ │     proxy :3128 (its only way out)       │   connection                 API, donkey-ai, mirror
+ │     /data  a file in this browser        │                              (open: the internet too)
+ │ service worker: everything else on       │
+ │   machine.<domain> is answered by :8080  │
+ └──────────────────────────────────────────┘
+```
+
+- *Where it runs.* In a frame the console keeps, out of sight, for as long
+  as the console is open: the machine lives in that tab. A service worker on
+  the machine's address answers every request for it from the front door of
+  the machine in the tab, so the agent is at the root of `machine.<domain>`
+  exactly as a container machine's is, the Machine page shows it in the same
+  frame, and a second window on the address works. The gateway's rule that a
+  machine's address takes no service workers has this one exception, a
+  worker `donkey-server` serves itself. Closing or reloading the console tab
+  stops the machine — the browser asks first — and there is nothing to stop
+  for being idle: a machine nobody is at is a closed tab. One tab runs it; in
+  a second console tab it reads as stopped, and cannot be started there
+  while the first has it.
+- *Its disk* is in the browser that made it (the origin's private file
+  system), and nowhere else: `/data` holds your home and your folders as it
+  does in a container, and what is installed over the image is kept beside
+  it. Another browser, another profile or cleared site data is an empty
+  machine, and there is no copy on the installation to bring one back from —
+  push what matters, or deploy it. Machines share one address, so the
+  gateway's rule for a browser somebody else signs in on applies here in
+  full: before it shows the second person's machine, what the first one's
+  left under the address is dropped, disk included. A machine in the browser
+  is for a browser of your own. The folder list a stopped machine shows is a
+  note the page keeps beside the disk.
+- *What it is handed* is what a container machine is handed, asked for by
+  the page when the machine starts: your sign-in for the CLI, the mirror's
+  addresses, your name for git, and a model token. The model token is a
+  lease: it is good while the page that runs the machine keeps renewing it
+  (every few minutes) and ends ten minutes after that page is gone. Starting
+  your machine in a second browser takes the lease from the first: that one
+  says so, and its model no longer answers.
+- *Its network.* The machine has no network device. Inside it,
+  `donkey machine serve` runs a proxy on a loopback port and points the
+  environment at it (`HTTPS_PROXY` and its relatives); each connection goes
+  from there through the page to `donkey-server` as a WebSocket, and the
+  server dials. So `machines.egress` is applied by `donkey-server`, from
+  where *it* stands in the network: *restricted* is the API, `donkey-ai` and
+  the package mirror, as for a container; *open* adds the public internet
+  and only that — an address that is private, loopback or link-local is
+  refused whatever name led to it, because from the server those are the
+  cluster's own services. Only programs that use a proxy get out: `npm`,
+  `pip`, `uv`, `go`, `curl`, `git` over https, Node itself. No `ssh`, no
+  `ping`, no UDP. Ports that software in the machine listens on are reached
+  as on a container machine, under `/.donkey/port/<port>/`.
+- *How fast.* One emulated CPU. Editing, the agent, a test run and a small
+  build are comfortable; compiling something large is a matter of patience,
+  and what a build needs in memory has to fit in 3968Mi.
+- *Which browsers.* A current Chrome or Edge, in a normal window: the
+  emulator needs WebAssembly that can wait for the page (JSPI), and the disk
+  needs storage a private window does not keep. Elsewhere the console says
+  so instead of offering a start.
+
+The disk image is the machine image, as a disk: `task machine-disk` takes
+the arm64 variant of `ghcr.io/adrianliechti/donkey-machine` (or of the image
+`MACHINE_IMAGE` names — build your own on
+[hack/Dockerfile.machine](hack/Dockerfile.machine) to change what is in it),
+puts this tree's `donkey` CLI into it and writes
+`bin/machine-disk/machine.erofs.zst`
+([hack/Dockerfile.machine-disk](hack/Dockerfile.machine-disk)). Nothing of
+it is run during the build, so it needs no emulation. `machines.image` then
+says where `donkey-server` finds that file:
+
+- *an http(s) address* — on either runtime, and the only way on Kubernetes.
+  The server fetches it once each time it starts, so a new image is a new
+  address or a restart;
+- *a path on the Docker host* — the installer mounts the folder the file is
+  in into `donkey-server`, read only, so a new image written in its place is
+  served without a restart.
+
+A browser downloads the image the first time a machine starts — some 350 MB
+compressed for the stock image, a little over a gigabyte in the browser's
+storage — keeps it, and fetches it again only when it has changed. The settings that describe a container (`cpu`, `idle`,
+`storageClass`, `skillsConfigMap`, `skillsDir`) are refused with
+`kind: browser` rather than ignored. The emulator itself is part of the
+`donkey-server` image; a server built outside Docker gets it from
+`task machine-vm`.
+
 **Not there yet.** One machine per person, and one folder open at a time. A
 restricted machine cannot clone from a Git host, so its folders start empty
 or from an app that is deployed here. Other ports share the machine's address

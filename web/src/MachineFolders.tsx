@@ -124,12 +124,18 @@ export function MachineDialog({
   const openApp = () => !busy && targetOK && onOpen({ folder: target, source: { space, app, commit } })
 
   // What opening a folder does to the machine, said once, where the buttons are.
+  // A machine of this browser's is no further than the tab it runs in.
+  const here = machine?.kind === 'browser'
   const consequence = !machine
     ? undefined
     : machine.state === 'absent'
-      ? 'A machine is made for the first folder you open.'
+      ? here
+        ? 'A machine is made for the first folder you open. It runs in this browser, which keeps its disk.'
+        : 'A machine is made for the first folder you open.'
       : machine.state === 'stopped' || machine.state === 'failed'
-        ? 'Your machine is started when a folder is opened.'
+        ? here
+          ? 'Your machine is started when a folder is opened, and runs in this tab until the console is closed.'
+          : 'Your machine is started when a folder is opened.'
         : open
           ? `Opening another folder ends what is running in ${open}.`
           : undefined
@@ -419,7 +425,11 @@ function MachineSection({ machine, open }: { machine: Machine; open?: string }) 
   const busy = stop.isPending || remove.isPending
   const live = machine.state === 'running' || machine.state === 'starting' || machine.state === 'failed'
   const status = {
-    absent: { tone: 'muted', label: 'No machine yet', text: 'One is made when you open a folder.' },
+    absent: {
+      tone: 'muted',
+      label: 'No machine yet',
+      text: machine.message || 'One is made when you open a folder.',
+    },
     stopped: { tone: 'muted', label: 'Stopped', text: 'Its disk is kept, and opening a folder starts it.' },
     starting: { tone: 'accent', label: 'Starting', text: '' },
     running: {
@@ -436,9 +446,11 @@ function MachineSection({ machine, open }: { machine: Machine; open?: string }) 
         <StatusLine tone={status.tone} label={status.label} busy={machine.state === 'starting'} size="md" />
         {status.text && <p className="text-sm leading-relaxed break-words text-ink-soft">{status.text}</p>}
         <p className="text-xs leading-relaxed text-muted">
-          {machine.idleMinutes
-            ? `A machine stops by itself when it goes unused for ${idleText(machine.idleMinutes)}, and keeps its disk`
-            : 'A machine keeps its disk when it stops'}
+          {machine.kind === 'browser'
+            ? 'Your machine runs in this browser, in the console’s tab: closing or reloading the console stops it. Its disk is kept in this browser, and nowhere else'
+            : machine.idleMinutes
+              ? `A machine stops by itself when it goes unused for ${idleText(machine.idleMinutes)}, and keeps its disk`
+              : 'A machine keeps its disk when it stops'}
           {machine.storage ? ` (${machine.storage}).` : '.'}
           {machine.egress === 'restricted' &&
             ' It has no way out to the internet: packages install from the installation’s mirror.'}

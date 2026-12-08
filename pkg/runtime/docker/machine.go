@@ -335,6 +335,9 @@ func (r *Runtime) AIProxyTokens(ctx context.Context) ([]string, error) {
 		if !found || !config.ValidMachineID(id) {
 			continue
 		}
+		if !rt.MachineAIAdmitted(record.Env[rt.MachineAIExpiresKey], time.Now()) {
+			continue
+		}
 		// Only accept machine tokens issued for this installation's endpoint.
 		if token := record.Env[rt.MachineAIKey]; token != "" && record.Env["OPENAI_BASE_URL"] == r.aiProxyURL() {
 			tokens = append(tokens, token)

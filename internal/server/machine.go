@@ -27,6 +27,11 @@ type MachineResponse struct {
 	// this person may have one.
 	Enabled bool `json:"enabled"`
 	Allowed bool `json:"allowed"`
+	// Kind is where the installation's machines run: "browser" for machines
+	// that run in their owners' browsers, absent for containers. A machine
+	// in a browser is the browser's to describe — the console asks the page
+	// at URL for its state and its folders, and tells it to start and stop.
+	Kind string `json:"kind,omitempty"`
 	// State is absent, stopped, starting, running or failed.
 	State string `json:"state"`
 	// URL is where the machine's own interface answers while it runs: the
@@ -80,6 +85,9 @@ func (s *Server) machines() (runtime.Machines, error) {
 	if !s.cfg.Machines.Enabled() {
 		return nil, errMachinesOff
 	}
+	if s.cfg.Machines.Browser() {
+		return nil, errBrowserMachine
+	}
 	provider, ok := s.rt.(runtime.MachineProvider)
 	if !ok {
 		return nil, fmt.Errorf("this installation's runtime cannot run machines")
@@ -114,6 +122,11 @@ func (s *Server) mayUseMachines(ctx context.Context) (bool, error) {
 // machine resolves the caller's machine, or answers why there is none.
 func (s *Server) machine(w http.ResponseWriter, r *http.Request) (runtime.Machines, string, bool) {
 	machines, err := s.machines()
+	if errors.Is(err, errBrowserMachine) {
+		// Nothing to act on here: the machine is in its owner's browser.
+		writeErr(w, http.StatusConflict, err)
+		return nil, "", false
+	}
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err)
 		return nil, "", false
@@ -169,7 +182,11 @@ func (s *Server) machineResponse(st *runtime.MachineStatus) MachineResponse {
 // handleGetMachine answers for everyone who is signed in, including those
 // with no machine to have: the console asks it to decide what to show.
 func (s *Server) handleGetMachine(w http.ResponseWriter, r *http.Request) {
+	browser := s.cfg.Machines.Enabled() && s.cfg.Machines.Browser()
 	machines, err := s.machines()
+	if browser {
+		_, err = s.browserMachines()
+	}
 	if err != nil {
 		writeJSON(w, http.StatusOK, MachineResponse{State: string(runtime.MachineAbsent)})
 		return
@@ -181,6 +198,10 @@ func (s *Server) handleGetMachine(w http.ResponseWriter, r *http.Request) {
 	}
 	if !allowed {
 		writeJSON(w, http.StatusOK, MachineResponse{Enabled: true, State: string(runtime.MachineAbsent)})
+		return
+	}
+	if browser {
+		writeJSON(w, http.StatusOK, s.browserMachineResponse())
 		return
 	}
 	st, err := machines.Status(r.Context(), config.MachineID(requestIdentity(r.Context()).Subject))

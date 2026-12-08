@@ -438,6 +438,16 @@ func dockerInstallAction(ctx context.Context, u *ui.UI, settings *config.Install
 	// credentials. No port leaves the machine; only the server calls it. Its
 	// mounts are a copy, so one added for builds alone stays off the API.
 	orchestratorMounts := slices.Clone(serverMounts)
+	// The disk image of machines that run in browsers is the API's to hand
+	// out: the folder it is in on this host, read-only, under the path the
+	// server is told. The folder, not the file, so that a new image written
+	// in its place is the one that is served.
+	if image, dir := config.DockerBrowserMachineImage(settings.Machines); dir != "" {
+		serverEnv["DONKEY_MACHINE_IMAGE"] = image
+		serverMounts = append(serverMounts, mount.Mount{
+			Type: mount.TypeBind, Source: dir, Target: config.DockerBrowserMachineImages, ReadOnly: true,
+		})
+	}
 	if err := replaceInfraContainer(ctx, cli, infraContainer{
 		Name:         dockerOrchestratorName,
 		Image:        settings.Image,
@@ -467,6 +477,7 @@ func dockerInstallAction(ctx context.Context, u *ui.UI, settings *config.Install
 	}
 
 	gatewayEnv := map[string]string{
+		"DONKEY_MACHINE_KIND":            settings.Machines.Kind,
 		"DONKEY_RUNTIME":                 "docker",
 		"DONKEY_STATE_DIR":               dockerDataDir,
 		"DONKEY_LISTEN":                  ":8090",

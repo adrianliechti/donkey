@@ -115,6 +115,25 @@ tasks:
     cmds:
       - docker buildx build --platform linux/amd64,linux/arm64 -f hack/Dockerfile.machine --build-arg VERSION={{.VERSION}} --build-arg WINGMAN_VERSION={{.WINGMAN_VERSION | default "latest"}} -t {{.IMAGE}}:{{.VERSION}} --push .
 
+  machine-vm:
+    desc: Generate what a browser runs a machine with — roomette's SDK, kernel and guest CPU — into internal/browservm/roomette (embedded into donkey-server)
+    dir: hack/vmassets
+    cmds:
+      - go run . -out ../../internal/browservm/roomette
+    sources:
+      - go.mod
+      - go.sum
+      - main.go
+    generates:
+      - ../../internal/browservm/roomette/roomette.wasm
+      - ../../internal/browservm/roomette/cpu.wasm
+
+  machine-disk:
+    desc: "Build the disk image of machines that run in browsers (machines.kind: browser) into bin/machine-disk/machine.erofs.zst"
+    cmds:
+      # The machine image as a disk: its arm64 variant, with this tree's CLI.
+      - docker buildx build -q -f hack/Dockerfile.machine-disk --build-arg VERSION={{.VERSION}} --build-arg MACHINE_IMAGE={{.MACHINE_IMAGE | default "ghcr.io/adrianliechti/donkey-machine:latest"}} --output type=local,dest=bin/machine-disk .
+
   demo-idp-image:
     desc: Build the DEMO fake identity provider image (into the local Docker daemon)
     cmds:

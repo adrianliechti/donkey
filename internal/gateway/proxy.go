@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 
@@ -108,13 +109,29 @@ func (s *Server) serveRoute(w http.ResponseWriter, r *http.Request, rt route) *s
 			// The machines' address leads each visitor to their own machine
 			// and to no other: which one is decided here, from the sign-in,
 			// and from nothing the request says.
-			owned, ok := s.machineOf(r.Context(), sess.Subject)
-			if !ok {
-				s.errorPage(w, http.StatusServiceUnavailable, "Your machine isn't running.",
-					"Opening a folder in the donkey console starts it.")
-				return sess
+			if s.cfg.BrowserMachines {
+				owned, ok := s.browserMachine(sess.Subject)
+				if !ok {
+					s.errorPage(w, http.StatusServiceUnavailable, "Machines aren't answering yet.",
+						"The installation is still starting — this usually takes a moment.")
+					return sess
+				}
+				// The path is put behind a prefix of donkey-server's: one that
+				// climbs out of it is not passed on.
+				if clean := path.Clean(r.URL.Path); r.URL.Path != clean && r.URL.Path != clean+"/" {
+					http.Error(w, "not a path of the machine's", http.StatusBadRequest)
+					return sess
+				}
+				rt = owned
+			} else {
+				owned, ok := s.machineOf(r.Context(), sess.Subject)
+				if !ok {
+					s.errorPage(w, http.StatusServiceUnavailable, "Your machine isn't running.",
+						"Opening a folder in the donkey console starts it.")
+					return sess
+				}
+				rt = owned
 			}
-			rt = owned
 		}
 		if !rt.allows(sess.Subject, sess.Email, sess.Groups) {
 			who := sess.Email
@@ -140,12 +157,18 @@ func (s *Server) serveRoute(w http.ResponseWriter, r *http.Request, rt route) *s
 		// A service worker would stay in the browser and answer for this
 		// address without asking the gateway again — for whoever signs in
 		// there next, too. Browsers name the request that installs one.
-		if r.Header.Get("Service-Worker") != "" {
+		//
+		// A machine that runs in a browser needs exactly one: donkey-server's
+		// own, which is how a page reaches what the machine serves. It is the
+		// only script that may become one, and it goes with everything else
+		// the browser stored when somebody else's machine is shown
+		// (claimBrowser).
+		if r.Header.Get("Service-Worker") != "" && !(rt.Browser && r.URL.Path == config.BrowserMachineWorker) {
 			http.Error(w, "A machine's address takes no service workers.", http.StatusForbidden)
 			return sess
 		}
 		if !fromToken {
-			claimBrowser(w, r, rt.Machine)
+			claimBrowser(w, r, rt.Machine, rt.Browser)
 		}
 	}
 	idpToken := s.idpToken(w, r, rt, sess, fromToken, time.Time{})
@@ -174,11 +197,19 @@ const machineBrowserCookie = "__Host-donkey-machine"
 // while it searches all of it, on the first visit of all moments. Cookies
 // are left alone too: the directive that clears them would take the
 // installation's sign-in with it.
-func claimBrowser(w http.ResponseWriter, r *http.Request, machine string) {
+//
+// keep is for a machine that runs in the browser, whose disk is part of what
+// the browser stored: the note is written again whenever a page is opened, so
+// that it does not run out while its owner keeps coming back — the storage
+// would be dropped with it, and the disk with the storage.
+func claimBrowser(w http.ResponseWriter, r *http.Request, machine string, keep bool) {
 	if c, err := r.Cookie(machineBrowserCookie); err == nil && c.Value == machine {
-		return
+		if !keep || !wantsHTML(r) {
+			return
+		}
+	} else {
+		w.Header().Set("Clear-Site-Data", `"storage"`)
 	}
-	w.Header().Set("Clear-Site-Data", `"storage"`)
 	http.SetCookie(w, &http.Cookie{
 		Name: machineBrowserCookie, Value: machine, Path: "/",
 		Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode,
@@ -311,7 +342,7 @@ func (s *Server) idpToken(w http.ResponseWriter, r *http.Request, rt route, sess
 // Telemetry plugins attach their observation hooks to the request context.
 func (s *Server) proxy(rt route, sess *session, fromToken bool, idpToken string) *httputil.ReverseProxy {
 	hop := http.RoundTripper(transport)
-	if rt.Machine != "" {
+	if rt.Machine != "" && !rt.Browser {
 		hop = machineTransport
 	}
 	return &httputil.ReverseProxy{
@@ -327,6 +358,10 @@ func (s *Server) proxy(rt route, sess *session, fromToken bool, idpToken string)
 				pr.Out.Header.Del("Authorization")
 			}
 			pr.SetURL(rt.Backend)
+			if rt.Prefix != "" {
+				pr.Out.URL.Path = rt.Prefix + pr.In.URL.Path
+				pr.Out.URL.RawPath = rt.Prefix + pr.In.URL.EscapedPath()
+			}
 			pr.Out.Header.Del("X-Forwarded-Prefix")
 			if rt.StripPrefix {
 				pr.Out.URL.Path = strings.TrimPrefix(pr.In.URL.Path, rt.Path)
@@ -365,7 +400,7 @@ func (s *Server) proxy(rt route, sess *session, fromToken bool, idpToken string)
 			// The control plane's credential at a machine never comes from a
 			// browser, so one that claims to is dropped here.
 			pr.Out.Header.Del(config.MachineControlHeader)
-			if rt.Machine != "" {
+			if rt.Machine != "" && !rt.Browser {
 				pr.Out.Header.Set(config.MachineGuardHeader, config.MachineGuardToken(s.cfg.SessionKey, rt.Machine))
 			}
 			// The session cookie is the gateway's, not the app's — don't leak
@@ -440,6 +475,11 @@ func (s *Server) proxy(rt route, sess *session, fromToken bool, idpToken string)
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if routeAllowsAllOrigins(rt) {
 				setCORSHeaders(w.Header())
+			}
+			if rt.Browser {
+				s.errorPage(w, http.StatusBadGateway, "Machines aren't answering.",
+					"The installation may be restarting — try again in a moment. ("+err.Error()+")")
+				return
 			}
 			if rt.Machine != "" {
 				// The wait is over and the machine still is not there. That is

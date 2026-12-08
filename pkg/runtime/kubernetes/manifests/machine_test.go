@@ -1,6 +1,7 @@
 package manifests
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 
@@ -323,6 +324,66 @@ func TestControlPlaneAdmitsMachinesOnlyWhenEnabled(t *testing.T) {
 	in.WorkloadNamespace = "workloads"
 	if got := machines(serverNetworkPolicy(in))[0].NamespaceSelector.MatchLabels[LabelNamespaceName]; got != "workloads" {
 		t.Errorf("shared placement: machines admitted from %q", got)
+	}
+}
+
+// A machine that runs in its owner's browser is no pod: nothing with the
+// machine role is admitted anywhere. What it reaches, donkey-server reaches
+// for it — so the server is the model endpoint's one peer, as it already is
+// one of the package mirror's — and both the server and the gateway are told
+// which kind of machine the installation has.
+func TestBrowserMachinesReachTheControlPlaneThroughTheServer(t *testing.T) {
+	in := systemInput()
+	in.Machines = config.MachineSettings{
+		Kind: config.MachineKindBrowser, Image: "https://files.example.com/machine.erofs.zst",
+	}
+	ai := aiNetworkPolicy(in)
+	if len(ai.Spec.Ingress) != 1 || len(ai.Spec.Ingress[0].From) != 1 {
+		t.Fatalf("the model endpoint admits %+v", ai.Spec.Ingress)
+	}
+	if peer := ai.Spec.Ingress[0].From[0]; !reflect.DeepEqual(peer, systemPeer(in.Namespace, ServerName)) {
+		t.Errorf("the model endpoint admits %+v, want donkey-server", peer)
+	}
+	server := systemPeer(in.Namespace, ServerName)
+	if !slices.ContainsFunc(packagesNetworkPolicy(in).Spec.Ingress[0].From, func(peer networkingv1.NetworkPolicyPeer) bool {
+		return reflect.DeepEqual(peer, server)
+	}) {
+		t.Error("the package mirror does not admit donkey-server")
+	}
+
+	env := func(name, container string) map[string]string {
+		t.Helper()
+		for _, obj := range SystemObjects(in) {
+			deployment, ok := obj.(*appsv1.Deployment)
+			if !ok || deployment.Name != name {
+				continue
+			}
+			out := map[string]string{}
+			for _, c := range deployment.Spec.Template.Spec.Containers {
+				if container != "" && c.Name != container {
+					continue
+				}
+				for _, e := range c.Env {
+					out[e.Name] = e.Value
+				}
+			}
+			return out
+		}
+		t.Fatalf("no deployment %s", name)
+		return nil
+	}
+	api := env(ServerName, "")
+	for key, want := range map[string]string{
+		"DONKEY_MACHINE_KIND":  config.MachineKindBrowser,
+		"DONKEY_MACHINE_IMAGE": in.Machines.Image,
+		"DONKEY_SERVER_HOST":   in.ServerHost(),
+	} {
+		if got := api[key]; got != want {
+			t.Errorf("donkey-server %s = %q, want %q", key, got, want)
+		}
+	}
+	if got := env(GatewayAppName, "")["DONKEY_MACHINE_KIND"]; got != config.MachineKindBrowser {
+		t.Errorf("donkey-gateway DONKEY_MACHINE_KIND = %q", got)
 	}
 }
 

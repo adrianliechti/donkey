@@ -2,6 +2,13 @@
 // cookie and rides along on every request by itself; a 401 means it expired,
 // and the registered handler reloads the page so the gateway signs in again.
 
+import {
+  browserMachine,
+  BrowserMachineError,
+  browserMachineMessage,
+  type BrowserMachineStatus,
+} from './browserMachine.ts'
+
 /** How an app is reached: open to anyone, behind the login, or cluster-only. */
 export type Exposure = 'public' | 'protected' | 'internal'
 export type AppMode = 'web' | 'api'
@@ -1170,6 +1177,12 @@ export type MachineState = 'absent' | 'stopped' | 'starting' | 'running' | 'fail
 export interface Machine {
   /** The installation offers machines at all. */
   enabled: boolean
+  /**
+   * Where the installation's machines run: 'browser' for machines their
+   * owners' browsers run themselves, with the disk in the browser's storage.
+   * Such a machine is this browser's to answer for (browserMachine.ts).
+   */
+  kind?: 'container' | 'browser'
   /** This person may have one (people who build here: admins and developers). */
   allowed: boolean
   state: MachineState
@@ -1231,16 +1244,88 @@ export interface OpenFolder {
   source?: MachineSource
 }
 
+// The server's word on the machine. Where machines run in browsers
+// (Machine.kind) it says only that, and where their page is: the machine is
+// this browser's, and the page that runs it answers for the rest. So every
+// machine call asks the server or that page, by what the server said last.
+let served: Machine | null = null
+
+async function servedMachine(fresh = false): Promise<Machine> {
+  if (fresh || !served) served = await request<Machine>('/v1/machine')
+  return served
+}
+
+const hereURL = (machine: Machine) =>
+  machine.kind === 'browser' && machine.enabled && machine.allowed && machine.url ? machine.url : null
+
+/** The server's machine with what this browser says of it. */
+function machineHere(machine: Machine, status: BrowserMachineStatus): Machine {
+  return {
+    ...machine,
+    state: status.state,
+    message: browserMachineMessage(status) || undefined,
+    startedAt: status.startedAt || undefined,
+    signInExpires: status.signInExpires || undefined,
+    folders: status.folders,
+  }
+}
+
+// machineCall asks the server, or — for a machine in this browser — the page
+// that runs it, whose refusals read like the server's.
+async function machineCall<T>(
+  server: () => Promise<T>,
+  here: (page: ReturnType<typeof browserMachine>, machine: Machine) => Promise<T>,
+): Promise<T> {
+  const machine = await servedMachine()
+  const url = hereURL(machine)
+  if (!url) return server()
+  try {
+    return await here(browserMachine(url), machine)
+  } catch (err) {
+    if (err instanceof BrowserMachineError) throw new ApiError(err.status, err.message)
+    throw err
+  }
+}
+
 export const api = {
-  machine: () => request<Machine>('/v1/machine'),
-  machineWorkspace: () => request<MachineWorkspace>('/v1/machine/workspace'),
+  machine: async (): Promise<Machine> => {
+    const machine = await servedMachine(true)
+    const url = hereURL(machine)
+    if (!url) return machine
+    try {
+      return machineHere(machine, await browserMachine(url).status())
+    } catch (err) {
+      // The page could not be asked. Starting says why, to who tries.
+      return { ...machine, state: 'absent', message: err instanceof Error ? err.message : undefined }
+    }
+  },
+  machineWorkspace: () =>
+    machineCall(
+      () => request<MachineWorkspace>('/v1/machine/workspace'),
+      (page) => page.workspace(),
+    ),
   openMachineFolder: (open: OpenFolder) =>
-    request<MachineWorkspace>('/v1/machine/workspace', { method: 'POST', body: JSON.stringify(open) }),
+    machineCall(
+      () => request<MachineWorkspace>('/v1/machine/workspace', { method: 'POST', body: JSON.stringify(open) }),
+      (page) => page.open(open),
+    ),
   // Starting a machine that already runs starts it again: a fresh sign-in,
   // and the installation's current image.
-  startMachine: () => request<Machine>('/v1/machine', { method: 'POST' }),
-  stopMachine: () => request<Machine>('/v1/machine/stop', { method: 'POST' }),
-  deleteMachine: () => request<Machine>('/v1/machine', { method: 'DELETE' }),
+  startMachine: () =>
+    machineCall(
+      () => request<Machine>('/v1/machine', { method: 'POST' }),
+      async (page, machine) => machineHere(machine, await page.start()),
+    ),
+  stopMachine: () =>
+    machineCall(
+      () => request<Machine>('/v1/machine/stop', { method: 'POST' }),
+      async (page, machine) => machineHere(machine, await page.stop()),
+    ),
+  deleteMachine: () =>
+    machineCall(
+      () => request<Machine>('/v1/machine', { method: 'DELETE' }),
+      async (page, machine) => machineHere(machine, await page.remove()),
+    ),
   // ping is the cheap "server up, token good" check — doctor runs the
   // expensive dependency probes and belongs to the System page alone.
   ping: () => request<{ ok: boolean }>('/v1/ping'),

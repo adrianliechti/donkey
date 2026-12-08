@@ -289,12 +289,18 @@ func dockerComposeFiles(settings *config.InstallFile, bundledRegistry bool) (map
 	// a copy, so one added for builds alone stays off the API.
 	orchestratorEnv := dockerOrchestratorEnv(serverEnv)
 	orchestratorVolumes := slices.Clone(serverVolumes)
+	// The disk image of machines that run in browsers: see dockerInstallAction.
+	if image, dir := config.DockerBrowserMachineImage(settings.Machines); dir != "" {
+		serverEnv["DONKEY_MACHINE_IMAGE"] = image
+		serverVolumes = append(serverVolumes, dir+":"+config.DockerBrowserMachineImages+":ro")
+	}
 	serverEnv["DONKEY_ORCHESTRATOR_URL"] = "http://" + dockerOrchestratorName + ":" + dockerOrchestratorPort
 	// The source history is written where deploys run, and served from there
 	// too: a folder of the state volume both processes already mount.
 	orchestratorEnv["DONKEY_DATA_DIR"] = dockerDataDir
 
 	gatewayEnv := map[string]string{
+		"DONKEY_MACHINE_KIND":            settings.Machines.Kind,
 		"DONKEY_RUNTIME":                 "docker",
 		"DONKEY_STATE_DIR":               dockerDataDir,
 		"DONKEY_LISTEN":                  ":8090",

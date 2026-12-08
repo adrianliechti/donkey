@@ -67,6 +67,11 @@ type Config struct {
 	// ServerHost is the console's hostname — always entitled to a
 	// certificate, whatever the routing table says.
 	ServerHost string
+	// BrowserMachines says the installation's machines run in their owners'
+	// browsers (machines.kind: browser): the machines' address then leads to
+	// donkey-server, which serves the page that runs one, instead of to a
+	// container.
+	BrowserMachines bool
 
 	OIDCIssuer       string
 	OIDCClientID     string
@@ -107,6 +112,7 @@ func FromEnv() (*Config, error) {
 		SystemNamespace:   envOr("DONKEY_SYSTEM_NAMESPACE", "donkey-system"),
 		WorkloadNamespace: os.Getenv("DONKEY_WORKLOAD_NAMESPACE"),
 		ServerHost:        os.Getenv("DONKEY_SERVER_HOST"),
+		BrowserMachines:   os.Getenv("DONKEY_MACHINE_KIND") == config.MachineKindBrowser,
 		OIDCIssuer:        os.Getenv("DONKEY_OIDC_ISSUER"),
 		OIDCClientID:      os.Getenv("DONKEY_OIDC_CLIENT_ID"),
 		OIDCClientSecret:  os.Getenv("DONKEY_OIDC_CLIENT_SECRET"),
@@ -213,6 +219,10 @@ type route struct {
 	// asking: it demands a sign-in and leads nowhere by itself. Once there is
 	// a visitor, their own machine's route takes its place — see machineOf.
 	Personal bool
+	// Browser marks the route of a machine that runs in its owner's browser:
+	// it leads to donkey-server, under Prefix — see browserMachine.
+	Browser bool
+	Prefix  string
 }
 
 // routeSource is where the routing table comes from — the one seam between
@@ -578,6 +588,26 @@ func (s *Server) machineOf(ctx context.Context, subject string) (route, bool) {
 		}
 	}
 	return route{}, false
+}
+
+// browserMachine is the route of the machine of one signed-in person where
+// machines run in browsers. There is nothing to look up: the page that runs
+// a machine, the disk image it boots and the relay for its connections are
+// all donkey-server's, on the route the console already has — under a path
+// of its own, so that nothing else of the API answers on the machines'
+// address — and with the same sealed sign-in, so the server knows whose
+// machine it is asked about.
+func (s *Server) browserMachine(subject string) (route, bool) {
+	api, ok := s.tableLookup(s.consoleHost(), "/")
+	if !ok || api.Backend == nil || !api.Token || subject == "" {
+		return route{}, false
+	}
+	return route{
+		Host: s.cfg.machineHost(), Path: "/", Login: true, Analytics: config.AnalyticsOff,
+		Backend: api.Backend, Token: true, Platform: api.Platform,
+		Machine: config.MachineID(subject), Owner: subject,
+		Browser: true, Prefix: config.BrowserMachineRoute,
+	}, true
 }
 
 func (s *Server) tableLookup(host, path string) (route, bool) {

@@ -5,6 +5,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -143,9 +144,14 @@ func aiDeployment(in SystemInput) *appsv1.Deployment {
 	}
 }
 
-// Only development machines may connect to the model proxy.
+// Only development machines may connect to the model proxy. A machine that
+// runs in its owner's browser has no pod to admit: donkey-server makes its
+// connections for it, so there it is the server that may.
 func aiNetworkPolicy(in SystemInput) *networkPolicy {
 	peers := machinePeers(in)
+	if in.Machines.Enabled() && in.Machines.Browser() {
+		peers = []networkingv1.NetworkPolicyPeer{systemPeer(in.Namespace, ServerName)}
+	}
 	policy := ingressPolicy(in, AIAppName, aiPort, peers)
 	if len(peers) == 0 {
 		policy.Spec.Ingress = nil

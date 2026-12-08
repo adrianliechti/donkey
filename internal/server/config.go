@@ -29,8 +29,11 @@ type Config struct {
 	// private CA to the exact mirror hosts configured in buildkitd.
 	RegistryMirrors map[string]string
 	Domain          string
-	BuildkitAddr    string
-	PackagesURL     string
+	// ServerHost is where the console answers when that is not the domain
+	// itself (serverHost in the install settings).
+	ServerHost   string
+	BuildkitAddr string
+	PackagesURL  string
 	// NamespacePrefix maps a space onto its own namespace; ignored when
 	// WorkloadNamespace names one namespace for the whole installation.
 	NamespacePrefix string
@@ -122,6 +125,7 @@ func FromEnv() (*Config, error) {
 			CAFile:          os.Getenv("DONKEY_REGISTRY_CA_FILE"),
 		},
 		Domain:            os.Getenv("DONKEY_DOMAIN"),
+		ServerHost:        os.Getenv("DONKEY_SERVER_HOST"),
 		BuildkitAddr:      os.Getenv("DONKEY_BUILDKIT_ADDR"),
 		PackagesURL:       envOr("DONKEY_PACKAGES_URL", "http://donkey-packages"),
 		NamespacePrefix:   envOr("DONKEY_NAMESPACE_PREFIX", config.DefaultNamespacePrefix),
@@ -317,6 +321,15 @@ func envOr(key, def string) string {
 
 // Scheme is always https for apps: the login gateway's cookies require it.
 func (c *Config) Scheme() string { return "https" }
+
+// ConsoleOrigin is the origin of the console's pages.
+func (c *Config) ConsoleOrigin() string {
+	host := c.ServerHost
+	if host == "" {
+		host = c.Domain
+	}
+	return c.Scheme() + "://" + host
+}
 
 // AppHost is the address of an app — see config.AppHost for the rule.
 func (c *Config) AppHost(space string, app *config.AppConfig) string {

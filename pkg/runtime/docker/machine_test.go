@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -158,5 +159,76 @@ func TestMachineRemembersItsFolders(t *testing.T) {
 		if err := machines.Remember(ctx, id, folders); err == nil {
 			t.Errorf("Remember(%q) accepted", id)
 		}
+	}
+}
+
+// A machine that runs in its owner's browser is nothing the engine runs.
+// What is kept is the model token donkey-ai accepts for it — for as long as
+// its page keeps saying it is there, and for one browser at a time.
+func TestBrowserMachineModelToken(t *testing.T) {
+	r := &Runtime{state: state{dir: t.TempDir()}, opts: Options{AIContainer: "donkey-ai"}}
+	machines := r.BrowserMachines()
+	ctx := context.Background()
+	tokens := func() []string {
+		t.Helper()
+		tokens, err := r.AIProxyTokens(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tokens
+	}
+	soon := time.Now().Add(10 * time.Minute)
+
+	if err := machines.Admit(ctx, testMachine, "dkm_first", soon); err != nil {
+		t.Fatal(err)
+	}
+	if got := tokens(); len(got) != 1 || got[0] != "dkm_first" {
+		t.Fatalf("tokens = %v", got)
+	}
+	if err := machines.Renew(ctx, testMachine, "dkm_first", soon); err != nil {
+		t.Fatalf("renewing one's own: %v", err)
+	}
+	// The same machine started in another browser: that one's token counts
+	// now, and the first is told so instead of taking it back.
+	if err := machines.Admit(ctx, testMachine, "dkm_second", soon); err != nil {
+		t.Fatal(err)
+	}
+	if err := machines.Renew(ctx, testMachine, "dkm_first", soon); !errors.Is(err, rt.ErrMachineSuperseded) {
+		t.Fatalf("renewing a superseded token: %v", err)
+	}
+	if err := machines.Withdraw(ctx, testMachine, "dkm_first"); err != nil {
+		t.Fatal(err)
+	}
+	if got := tokens(); len(got) != 1 || got[0] != "dkm_second" {
+		t.Fatalf("withdrawing a superseded token took the current one: %v", got)
+	}
+	// A page that went away without saying so: its token stops counting by
+	// itself, and whoever comes next is not held up by it.
+	if err := machines.Admit(ctx, testMachine, "dkm_second", time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if got := tokens(); len(got) != 0 {
+		t.Fatalf("a token past its time is still honoured: %v", got)
+	}
+	if err := machines.Renew(ctx, testMachine, "dkm_third", soon); err != nil {
+		t.Fatalf("renewing after the other ran out: %v", err)
+	}
+	if err := machines.Withdraw(ctx, testMachine, "dkm_third"); err != nil {
+		t.Fatal(err)
+	}
+	if got := tokens(); len(got) != 0 {
+		t.Fatalf("a withdrawn token is still honoured: %v", got)
+	}
+	for _, call := range []error{
+		machines.Admit(ctx, "not-a-machine", "dkm_x", soon),
+		machines.Renew(ctx, "../escape", "dkm_x", soon),
+		machines.Withdraw(ctx, "", "dkm_x"),
+	} {
+		if call == nil {
+			t.Error("a name that is no machine's was taken")
+		}
+	}
+	if endpoints := machines.Endpoints(); endpoints.API == "" || endpoints.AI != r.aiProxyURL() {
+		t.Errorf("endpoints = %+v", endpoints)
 	}
 }

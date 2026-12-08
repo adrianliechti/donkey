@@ -423,6 +423,7 @@ func controlPlaneEnv(in SystemInput, port int32) []corev1.EnvVar {
 		{Name: "DONKEY_EXTERNAL_DNS_RECORD_TYPE", Value: in.ExternalDNS.EffectiveRecordType()},
 		{Name: "DONKEY_EXTERNAL_DNS_TTL", Value: strconv.FormatInt(in.ExternalDNS.TTL, 10)},
 		{Name: "DONKEY_AI_MODEL", Value: in.AIModel},
+		{Name: "DONKEY_MACHINE_KIND", Value: in.Machines.Kind},
 		{Name: "DONKEY_MACHINE_IMAGE", Value: in.Machines.Image},
 		{Name: "DONKEY_MACHINE_STORAGE", Value: in.Machines.Storage},
 		{Name: "DONKEY_MACHINE_STORAGE_CLASS", Value: in.Machines.StorageClass},
@@ -486,6 +487,9 @@ func serverDeployment(in SystemInput) *appsv1.Deployment {
 	env := append(controlPlaneEnv(in, serverPort),
 		// Where plans, deploys and the changes serialized with them go.
 		corev1.EnvVar{Name: "DONKEY_ORCHESTRATOR_URL", Value: OrchestratorEndpoint(in.Namespace)},
+		// Where the console is: what a machine in a browser lets itself be
+		// shown by.
+		corev1.EnvVar{Name: "DONKEY_SERVER_HOST", Value: in.ServerHost()},
 		corev1.EnvVar{Name: "DONKEY_TELEMETRY_OTLP_ENDPOINT", Value: TelemetryOTLPEndpoint(in.Namespace)},
 		corev1.EnvVar{Name: "DONKEY_OIDC_ISSUER", Value: in.OIDCIssuer},
 		corev1.EnvVar{Name: "DONKEY_OIDC_SCOPE", Value: in.OIDCScope},

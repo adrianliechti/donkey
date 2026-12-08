@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"io"
 	"maps"
 	"net"
@@ -46,6 +47,50 @@ type Machines interface {
 	// running machine can read that. A machine without a disk has nothing to
 	// keep a note with, which is no error.
 	Remember(ctx context.Context, id string, folders []MachineFolder) error
+}
+
+// BrowserMachineProvider is the optional runtime capability behind machines
+// that run in their owners' browsers (machines.kind: browser).
+type BrowserMachineProvider interface {
+	BrowserMachines() BrowserMachines
+}
+
+// BrowserMachines is the little a runtime does for a machine that runs in a
+// browser. There is no container, no disk and no route to keep: the browser
+// has the machine, and donkey-server relays its connections. What is left is
+// to say where those connections may go, and to let donkey-ai know the
+// machine's model token for as long as the machine is there.
+//
+// A person has one machine, so one token counts at a time: the one of the
+// browser that started the machine last.
+type BrowserMachines interface {
+	// Endpoints is the control plane as donkey-server reaches it on a
+	// machine's behalf — what a container machine is given as its
+	// environment, and all a machine with restricted egress may reach.
+	Endpoints() MachineEndpoints
+	// Admit has donkey-ai accept the machine's model token until the given
+	// time, in place of any it accepted for that machine before.
+	Admit(ctx context.Context, id, aiToken string, until time.Time) error
+	// Renew keeps the token accepted until the given time: a machine that is
+	// still there asks before the last one passes, and one whose tab was
+	// closed is forgotten by itself. It answers ErrMachineSuperseded when
+	// another token has been admitted for the machine since and still counts.
+	Renew(ctx context.Context, id, aiToken string, until time.Time) error
+	// Withdraw takes the token back, if it is still the machine's.
+	Withdraw(ctx context.Context, id, aiToken string) error
+}
+
+// ErrMachineSuperseded says a machine in a browser was started again
+// somewhere else, which took its model token's place.
+var ErrMachineSuperseded = errors.New("the machine was started in another browser since")
+
+// MachineEndpoints is the control plane from inside the runtime: the API,
+// the model endpoint (donkey-ai) and the package mirror. One the installation
+// does not have is empty.
+type MachineEndpoints struct {
+	API      string
+	AI       string
+	Packages string
 }
 
 // MachineFolder is one folder of a machine's workspace.
@@ -243,3 +288,19 @@ func MachineDialer(patience time.Duration) func(ctx context.Context, network, ad
 // MachineAIKey is the entry of a machine's stored environment that holds its
 // AI stand-in token — what the runtimes hand to donkey-ai as valid.
 const MachineAIKey = "OPENAI_API_KEY"
+
+// MachineAIExpiresKey is the entry beside it that says until when (RFC 3339).
+// Only a machine in a browser has one: nothing stops it the way a container
+// is stopped, so its token is admitted for a while at a time
+// (BrowserMachines.Admit).
+const MachineAIExpiresKey = "DONKEY_MACHINE_AI_EXPIRES"
+
+// MachineAIAdmitted reports whether a stored environment's model token still
+// counts at now.
+func MachineAIAdmitted(expires string, now time.Time) bool {
+	if expires == "" {
+		return true
+	}
+	until, err := time.Parse(time.RFC3339, expires)
+	return err == nil && now.Before(until)
+}
