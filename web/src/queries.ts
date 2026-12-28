@@ -21,6 +21,7 @@ import {
   type OpenFolder,
   type ResourceRange,
   type SpaceConfig,
+  type ServiceOption,
   type TrafficRange,
   type TrafficSource,
 } from './api'
@@ -247,7 +248,7 @@ export const appServicesQuery = (space: string, app: string) =>
 export const spaceServicesQuery = (space: string) =>
   queryOptions({
     queryKey: ['space-services', space],
-    queryFn: async () => (await api.spaceAddons(space)).addons ?? [],
+    queryFn: () => api.spaceAddons(space),
   })
 
 // A service's variables with their values — secrets, so never kept around
@@ -420,11 +421,33 @@ export function useAppServices(space: string, app: string) {
 }
 
 export function useSpaceServices(space: string, enabled = true) {
-  return present(useQuery({ ...spaceServicesQuery(space), enabled }))
+  const result = present(useQuery({ ...spaceServicesQuery(space), enabled }))
+  const policy = result.data?.servicePolicy
+  return { ...result, data: result.data?.addons ?? null, policy }
 }
 
 export function useServiceBinding(space: string, service: string) {
   return present(useQuery(serviceBindingQuery(space, service)))
+}
+
+// A preview only controls the picker. Mutations always recheck the current inventory.
+export function useServiceOptions(space: string, selected: ServiceOption[], candidates: ServiceOption[]) {
+  const { data: fleet, error: fleetError } = useFleet()
+  const hasCandidates = !!space && candidates.length > 0
+  const enabled = hasCandidates && (!!fleet?.servicePolicyEnabled || (!fleet && !!fleetError))
+  const query = useQuery({
+    queryKey: ['service-options', space, selected, candidates],
+    queryFn: () => api.serviceOptions(space, selected, candidates),
+    enabled,
+    retry: false,
+  })
+  if (!enabled) return { blocked: () => '', loading: hasCandidates && !fleet }
+  const failed = query.error ? errText(query.error, 'Unable to check the service policy.') : ''
+  const blocked = query.data?.blocked ?? {}
+  return {
+    blocked: (name: string) => failed || (Object.hasOwn(blocked, name) ? blocked[name] : ''),
+    loading: !query.data && !failed,
+  }
 }
 
 export function useCatalog(space?: string, enabled = true) {
@@ -439,6 +462,7 @@ export function useInvalidateServices() {
   return (space: string) => {
     qc.invalidateQueries({ queryKey: spaceServicesQuery(space).queryKey })
     qc.invalidateQueries({ queryKey: ['app-services', space] })
+    qc.invalidateQueries({ queryKey: ['service-options', space] })
     qc.invalidateQueries({ queryKey: fleetQuery.queryKey })
   }
 }

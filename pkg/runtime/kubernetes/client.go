@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -15,6 +16,7 @@ import (
 	k8sclient "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/util/flowcontrol"
 
 	"github.com/adrianliechti/donkey/internal/config"
 	"github.com/adrianliechti/donkey/pkg/runtime/kubernetes/manifests"
@@ -28,8 +30,6 @@ func restConfig(kubeContext string) (*rest.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("loading kubeconfig context %q: %w", kubeContext, err)
 	}
-	cfg.QPS = 50
-	cfg.Burst = 100
 	return cfg, nil
 }
 
@@ -85,7 +85,7 @@ func (c *Client) WithInstallation(installation string, namespaces ...string) *Cl
 	out.Installation = installation
 	out.Namespaces = nil
 	for _, ns := range namespaces {
-		if ns != "" {
+		if ns != "" && !slices.Contains(out.Namespaces, ns) {
 			out.Namespaces = append(out.Namespaces, ns)
 		}
 	}
@@ -122,11 +122,7 @@ func (c *Client) Confined() bool { return len(c.Namespaces) > 0 }
 // (Certificate or DNSEndpoint) whose operator isn't installed. An
 // absent group is an answer, not an error.
 func (c *Client) HasResource(groupVersion, kind string) (bool, error) {
-	disco, err := discovery.NewDiscoveryClientForConfig(c.Config)
-	if err != nil {
-		return false, err
-	}
-	list, err := disco.ServerResourcesForGroupVersion(groupVersion)
+	list, err := c.Clientset.Discovery().ServerResourcesForGroupVersion(groupVersion)
 	if apierrors.IsNotFound(err) {
 		return false, nil
 	}
@@ -171,8 +167,6 @@ func NewInCluster() (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("loading in-cluster credentials: %w", err)
 	}
-	cfg.QPS = 50
-	cfg.Burst = 100
 	// The API server is never reached through a forward proxy. client-go
 	// otherwise falls back to http.ProxyFromEnvironment, so an installation
 	// that sets build.proxy (for the build engine, and for donkey-server's
@@ -185,11 +179,22 @@ func NewInCluster() (*Client, error) {
 }
 
 func fromRest(cfg *rest.Config) (*Client, error) {
-	dyn, err := dynamic.NewForConfig(cfg)
+	// Typed clients, discovery and dynamic requests all draw from the same
+	// budget. Separate NewForConfig calls otherwise allocate separate buckets.
+	cfg = rest.CopyConfig(cfg)
+	if cfg.RateLimiter == nil {
+		cfg.QPS, cfg.Burst = 50, 100
+		cfg.RateLimiter = flowcontrol.NewTokenBucketRateLimiter(cfg.QPS, cfg.Burst)
+	}
+	httpClient, err := rest.HTTPClientFor(cfg)
 	if err != nil {
 		return nil, err
 	}
-	cs, err := k8sclient.NewForConfig(cfg)
+	dyn, err := dynamic.NewForConfigAndClient(cfg, httpClient)
+	if err != nil {
+		return nil, err
+	}
+	cs, err := k8sclient.NewForConfigAndClient(cfg, httpClient)
 	if err != nil {
 		return nil, err
 	}

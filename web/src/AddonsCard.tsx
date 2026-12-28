@@ -4,6 +4,7 @@ import { api, type AddAddonRequest, type SpaceAddonEntry } from './api'
 import { AddServiceDialog } from './AddonForm'
 import { useAppServices, useInvalidateServices, useSpaceServices } from './queries'
 import { serviceUI } from './serviceProtocol'
+import { connectionVerdict, policyLabel, policyLines } from './policyVerdict'
 import {
   Chip,
   ErrorNote,
@@ -32,7 +33,7 @@ export function AddonsCard({ space, app }: { space: string; app: string }) {
   const [note, setNote] = useState('')
 
   const { data: addons, error: loadError } = useAppServices(space, app)
-  const { data: available } = useSpaceServices(space)
+  const { data: available, policy } = useSpaceServices(space)
   const invalidate = useInvalidateServices()
 
   const connected = new Map((addons ?? []).map((a) => [a.name, a]))
@@ -102,6 +103,7 @@ export function AddonsCard({ space, app }: { space: string; app: string }) {
             const { Icon } = serviceUI(entry.protocol)
             const unready = Boolean(entry.state && entry.state !== 'ready')
             const busy = pending === entry.name
+            const reason = on ? '' : connectionVerdict(policy)
             return (
               <ListRow
                 key={entry.name}
@@ -124,7 +126,7 @@ export function AddonsCard({ space, app }: { space: string; app: string }) {
                       icon={Link2}
                       size="sm"
                       label={`Connect ${entry.name}`}
-                      disabled={pending !== '' || unready}
+                      disabled={pending !== '' || unready || !!reason}
                       onClick={() => run(entry.name, () => api.addAddon(space, app, { name: entry.name }))}
                     />
                   )
@@ -137,7 +139,12 @@ export function AddonsCard({ space, app }: { space: string; app: string }) {
                     <span className="font-mono text-[11px] text-muted">{entry.type}</span>
                   )}
                   {unready && <StateChip state={entry.state!} />}
-                  {!on && !unready && <span className="text-xs text-muted">not connected</span>}
+                  {!on && !unready && (
+                    // A row has room for a word; the whole verdict is in its title.
+                    <span className="text-xs text-muted" title={reason ? policyLines(reason).join('\n') : undefined}>
+                      {reason ? policyLabel(reason) : 'not connected'}
+                    </span>
+                  )}
                   {keys.length > 0 && (
                     <span
                       className="flex flex-wrap gap-1"
@@ -159,6 +166,7 @@ export function AddonsCard({ space, app }: { space: string; app: string }) {
       <SuccessNote message={note} />
       <AddServiceDialog
         space={space}
+        app={app}
         open={adding}
         title="New service"
         submitLabel="Create and connect"

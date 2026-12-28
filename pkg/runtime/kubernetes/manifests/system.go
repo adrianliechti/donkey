@@ -73,7 +73,8 @@ type SystemInput struct {
 
 	// PlatformAdmins optionally seeds the persisted platform settings.
 	// Otherwise the first verified sign-in becomes the first platform admin.
-	PlatformAdmins *config.AccessConfig
+	PlatformAdmins   *config.AccessConfig
+	PlatformDefaults config.PlatformConfig
 
 	OIDCIssuer       string // OIDC issuer of the login gateway
 	OIDCClientID     string
@@ -108,6 +109,7 @@ type SystemInput struct {
 	AddonImagePullSecrets []string
 	AddonPlugins          config.AddonPlugins
 	CommonOfferings       config.CommonOfferings
+	ServicePolicy         *config.ServicePolicy
 	ProxyServices         config.ProxyServices
 
 	BuildkitImage string
@@ -412,6 +414,7 @@ func controlPlaneEnv(in SystemInput, port int32) []corev1.EnvVar {
 		{Name: "DONKEY_ADDON_IMAGE_PULL_SECRETS", Value: strings.Join(in.AddonImagePullSecrets, ",")},
 		{Name: "DONKEY_ADDON_PLUGINS", Value: in.AddonPlugins.JSON()},
 		{Name: "DONKEY_COMMON_OFFERINGS", Value: in.CommonOfferings.JSON()},
+		{Name: "DONKEY_SERVICE_POLICY", Value: strings.ReplaceAll(in.ServicePolicy.JSON(), "$", "$$")},
 		{Name: "DONKEY_PROXY_SERVICES", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
 			LocalObjectReference: corev1.LocalObjectReference{Name: ProxyAppName}, Key: ProxyConfigKey,
 		}}},
@@ -436,6 +439,7 @@ func controlPlaneEnv(in SystemInput, port int32) []corev1.EnvVar {
 		// and the orchestrator verify them again after the server.
 		secretEnvVar("DONKEY_SESSION_KEY", "DONKEY_SESSION_KEY"),
 		secretEnvVar("DONKEY_TELEMETRY_KEY", "DONKEY_TELEMETRY_KEY"),
+		{Name: "DONKEY_PLATFORM_DEFAULTS", Value: in.PlatformDefaults.DefaultsJSON()},
 		{Name: "DONKEY_PLATFORM_ADMINS", Value: adminsJSON(in)},
 		secretEnvVar("DONKEY_REGISTRY_PASSWORD", "DONKEY_REGISTRY_PASSWORD"),
 		secretEnvVar("OPENAI_API_KEY", "OPENAI_API_KEY"),

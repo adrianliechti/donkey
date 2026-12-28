@@ -1,5 +1,15 @@
 import { Link } from '@tanstack/react-router'
-import { AppWindow, Check, Database, ExternalLink, HardDrive, Loader2, Network, UploadCloud } from 'lucide-react'
+import {
+  AppWindow,
+  ShieldAlert,
+  Check,
+  Database,
+  ExternalLink,
+  HardDrive,
+  Loader2,
+  Network,
+  UploadCloud,
+} from 'lucide-react'
 import type { ActiveDeploy, AppSummary, SpaceAddonEntry } from './api'
 import { AppIcon } from './AppIcon'
 import { preloadConsole } from './consoles'
@@ -8,11 +18,13 @@ import { DeployState } from './DeployProgress'
 import { spaceState, summarizeSpaces } from './fleet'
 import { ago } from './format'
 import { useDeploys, useFleet, useSpaceServices } from './queries'
+import { OfferingBadges } from './ServicePolicy'
 import { serviceUI } from './serviceProtocol'
 import { tileClass } from './controls'
 import { appInsights } from './insights'
 import {
   Button,
+  Callout,
   Chip,
   EmptyState,
   ErrorNote,
@@ -45,7 +57,7 @@ export function SpaceOverview({ space }: { space: string }) {
   const { deploys, byApp } = useDeploys()
   const openDeploy = useDeploy()
   const role = data?.roles[space] ?? 'viewer'
-  const { data: services } = useSpaceServices(space, !!data && role !== 'viewer')
+  const { data: services, policy, error: servicesError } = useSpaceServices(space, !!data && role !== 'viewer')
 
   if (error)
     return (
@@ -120,6 +132,20 @@ export function SpaceOverview({ space }: { space: string }) {
         </div>
       )}
 
+      <ErrorNote message={servicesError} />
+      {policy && policy.status !== 'compliant' && (
+        <Callout
+          tone="warning"
+          icon={ShieldAlert}
+          title={
+            policy.status === 'noncompliant'
+              ? 'Noncompliant with the service policy'
+              : 'Service policy check unavailable'
+          }
+        >
+          <span className="whitespace-pre-line">{policy.reason}</span>
+        </Callout>
+      )}
       {services && services.length > 0 && (
         // A step more room above the second group than within it.
         <section className="space-y-6 pt-4" aria-label="Services">
@@ -262,8 +288,14 @@ function ServiceTile({ space, service }: { space: string; service: SpaceAddonEnt
       <Mark>
         <view.Icon className="size-4" aria-hidden />
       </Mark>
-      <span className="min-w-0">
-        <span className="block truncate font-mono text-sm font-semibold text-ink">{service.name}</span>
+      <span className="@container min-w-0 flex-1">
+        {/* Tags end the name line, as on an app tile, so every tile keeps two lines. */}
+        <span className="flex items-center gap-2">
+          <span className="min-w-0 flex-1 truncate font-mono text-sm font-semibold text-ink" title={service.name}>
+            {service.name}
+          </span>
+          <OfferingBadges offering={service} tile />
+        </span>
         <span className={`block truncate text-xs ${service.state === 'failed' ? 'text-danger' : 'text-muted'}`}>
           {unready
             ? `${service.state}${service.message ? `: ${service.message}` : ''}`

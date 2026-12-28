@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/adrianliechti/donkey/internal/config"
 	"github.com/adrianliechti/donkey/internal/identity"
 	"github.com/adrianliechti/donkey/internal/serviceproxy"
+	addonv1 "github.com/adrianliechti/donkey/pkg/addons/v1"
 	"github.com/adrianliechti/donkey/pkg/runtime"
 )
 
@@ -486,13 +488,22 @@ func (s *Server) handleAddAppService(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	shared := connection.Binding
+	ensure := len(shared) == 0 || req.External
+	if ensure && req.Type == "" {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("the space has no service named %q — give a type to create it", req.Name))
+		return
+	}
+	choice := runtime.ServiceChoice{Name: req.Name, Type: req.Type}
+	if !ensure {
+		choice.App = app
+	}
+	if err := runtime.CheckServiceSelection(ctx, s.rt, s.cfg.ServicePolicy, space, []runtime.ServiceChoice{choice}); err != nil {
+		writeErr(w, statusFor(err), err)
+		return
+	}
 	created := false
 	var parameters map[string]any
-	if len(shared) == 0 || req.External {
-		if req.Type == "" {
-			writeErr(w, http.StatusNotFound, fmt.Errorf("the space has no service named %q — give a type to create it", req.Name))
-			return
-		}
+	if ensure {
 		shared, parameters, err = s.rt.EnsureService(ctx, space, req.serviceSpec())
 		if err != nil {
 			writeErr(w, statusFor(err), err)
@@ -517,6 +528,21 @@ func statusFor(err error) int {
 		return http.StatusBadRequest
 	}
 	return http.StatusBadGateway
+}
+
+func (s *Server) offeringMetadata(desc *addonv1.Offering) config.OfferingPolicyMetadata {
+	if s.cfg.ServicePolicy != nil {
+		meta := s.cfg.ServicePolicy.Offering(desc)
+		return config.OfferingPolicyMetadata{Tags: meta.Tags, Authorization: meta.Authorization}
+	}
+	meta := config.OfferingPolicyMetadata{Tags: desc.Tags}
+	for _, proxy := range s.cfg.ProxyServices {
+		if proxy.Name == desc.Id {
+			meta.Authorization = proxy.Authorization
+			break
+		}
+	}
+	return meta
 }
 
 // handleCatalog is the service catalog: what the console can offer, each
@@ -548,13 +574,13 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		Update     bool `json:"update"`
 	}
 	type entry struct {
-		Type               string         `json:"type"`
-		Provider           string         `json:"provider,omitempty"`
-		Protocol           string         `json:"protocol,omitempty"`
-		Title              string         `json:"title"`
-		Description        string         `json:"description"`
-		Category           string         `json:"category,omitempty"`
-		Tags               []string       `json:"tags,omitempty"`
+		Type        string `json:"type"`
+		Provider    string `json:"provider,omitempty"`
+		Protocol    string `json:"protocol,omitempty"`
+		Title       string `json:"title"`
+		Description string `json:"description"`
+		Category    string `json:"category,omitempty"`
+		config.OfferingPolicyMetadata
 		Icon               string         `json:"icon,omitempty"`
 		DocumentationURL   string         `json:"documentationUrl,omitempty"`
 		Shared             bool           `json:"shared,omitempty"`
@@ -587,7 +613,7 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		spaceOffering, _ := policy.Offering(desc.Id)
 		e := entry{
 			Type: desc.Id, Provider: provider, Protocol: addons.NormalizeProtocol(desc.Protocol), Title: desc.Title, Description: desc.Description,
-			Category: desc.Category, Tags: desc.Tags, Icon: desc.Icon, DocumentationURL: desc.DocumentationUrl, Shared: desc.Shared,
+			OfferingPolicyMetadata: s.offeringMetadata(desc), Category: desc.Category, Icon: desc.Icon, DocumentationURL: desc.DocumentationUrl, Shared: desc.Shared,
 			Capabilities: capabilities{RetainData: desc.GetCapabilities().GetRetainData(), Update: desc.GetCapabilities().GetUpdate()},
 			Available:    true, Env: []envEntry{}, Keys: addons.EnvNames(desc),
 			Common: config.SpaceConfig{}.OfferingAllowed(s.cfg.CommonOfferings, desc.Id),
@@ -651,12 +677,19 @@ func (s *Server) handleListSpaceServices(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	bindings, err := s.rt.ListServices(r.Context(), space, addons.SharedOwner)
+	bindings, err := s.rt.ListServices(r.Context(), space, addons.AllOwners)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
+	attachments := map[string][]string{}
+	for _, b := range bindings {
+		if b.Owner != addons.SharedOwner {
+			attachments[b.Name] = append(attachments[b.Name], b.Owner)
+		}
+	}
 	type entry struct {
+		config.OfferingPolicyMetadata
 		Name       string         `json:"name"`
 		Keys       []string       `json:"keys"`
 		AttachedTo []string       `json:"attachedTo"`
@@ -668,20 +701,48 @@ func (s *Server) handleListSpaceServices(w http.ResponseWriter, r *http.Request)
 		State   string `json:"state,omitempty"`
 		Message string `json:"message,omitempty"`
 	}
+	// Resolve metadata by offering ID, including offerings since disabled or
+	// deprecated. A slow provider must not hold up the space inventory.
+	lookupCtx, cancel := context.WithTimeout(r.Context(), addons.CatalogWait)
+	defer cancel()
+	metadata := map[string]config.OfferingPolicyMetadata{}
 	out := []entry{}
 	for _, b := range bindings {
-		attached, err := s.rt.ServiceAttachments(r.Context(), space, b.Name)
-		if err != nil {
-			writeErr(w, http.StatusBadGateway, err)
-			return
+		if b.Owner != addons.SharedOwner {
+			continue
 		}
+		attached := attachments[b.Name]
+		slices.Sort(attached)
 		if attached == nil {
 			attached = []string{}
 		}
-		out = append(out, entry{Name: b.Name, Keys: b.Keys, Type: b.Type, Protocol: b.Protocol, AttachedTo: attached,
+		id := config.NormalizeAddonType(b.Type)
+		meta := metadata[id]
+		if b.Offering != nil {
+			meta = s.offeringMetadata(b.Offering)
+		} else if _, seen := metadata[id]; id != "" && !seen {
+			desc, err := addons.Describe(lookupCtx, id)
+			if err != nil {
+				desc = &addonv1.Offering{Id: id}
+			}
+			meta = s.offeringMetadata(desc)
+			metadata[id] = meta
+		}
+		out = append(out, entry{OfferingPolicyMetadata: meta, Name: b.Name, Keys: b.Keys, Type: b.Type, Protocol: b.Protocol, AttachedTo: attached,
 			Parameters: b.Parameters, State: b.State, Message: b.Message})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"addons": out})
+	response := map[string]any{"addons": out}
+	if s.cfg.ServicePolicy != nil {
+		reason, err := runtime.EvaluateServicePolicy(r.Context(), s.cfg.ServicePolicy, space, bindings)
+		status := "compliant"
+		if err != nil {
+			status, reason = "unknown", err.Error()
+		} else if reason != "" {
+			status = "noncompliant"
+		}
+		response["servicePolicy"] = map[string]string{"status": status, "reason": reason}
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 // handleAddSpaceService creates (or re-applies) a service of the space without
@@ -707,6 +768,11 @@ func (s *Server) handleAddSpaceService(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := s.rt.CheckSpaceFree(ctx, space); err != nil {
 		writeErr(w, http.StatusConflict, err)
+		return
+	}
+	choice := runtime.ServiceChoice{Name: req.Name, Type: req.Type}
+	if err := runtime.CheckServiceSelection(ctx, s.rt, s.cfg.ServicePolicy, space, []runtime.ServiceChoice{choice}); err != nil {
+		writeErr(w, statusFor(err), err)
 		return
 	}
 	_, parameters, err := s.rt.EnsureService(ctx, space, req.serviceSpec())

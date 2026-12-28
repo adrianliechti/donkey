@@ -2,6 +2,7 @@ package kubernetes
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"testing"
@@ -9,11 +10,57 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/adrianliechti/donkey/internal/config"
 	rt "github.com/adrianliechti/donkey/pkg/runtime"
 	"github.com/adrianliechti/donkey/pkg/runtime/kubernetes/manifests"
 )
+
+func TestLegacyMaintenanceMarkerIsInitializedOnlyOnDemand(t *testing.T) {
+	const space, namespace = "team", "donkey-team"
+	ns := manifests.Namespace(space, namespace)
+	ns.Labels[manifests.LabelInstallation] = manifests.DefaultSystemNamespace
+	client := fake.NewClientset(ns)
+	r := NewRuntime(&Client{Clientset: client}, Options{Placement: manifests.Placement{NamespacePrefix: "donkey-"}})
+	snapshot, err := r.ListMaintenanceSpaces(t.Context())
+	if err != nil || snapshot[space].Save == nil {
+		t.Fatalf("legacy space missing: %v", err)
+	}
+	if actions := client.Actions(); len(actions) != 2 || actions[0].GetVerb() != "list" || actions[1].GetVerb() != "list" {
+		t.Fatalf("healthy legacy namespace caused additional requests: %v", actions)
+	}
+	state := config.SpaceMaintenance{NoncompliantSince: 123}
+	if err := snapshot[space].Save(t.Context(), state); err != nil {
+		t.Fatal(err)
+	}
+	cms := client.CoreV1().ConfigMaps(namespace)
+	cm, err := cms.Get(t.Context(), manifests.SpaceMarkerName(space), metav1.GetOptions{})
+	if err != nil || cm.Data[maintenanceKey] != "" {
+		t.Fatalf("new generation inherited old timestamps: %v", err)
+	}
+	cm.UID, cm.ResourceVersion = "space-generation", "17"
+	cm, err = cms.Update(t.Context(), cm, metav1.UpdateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = r.ListMaintenanceSpaces(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.ClearActions()
+	if err := snapshot[space].Save(t.Context(), state); err != nil {
+		t.Fatal(err)
+	}
+	actions := client.Actions()
+	if len(actions) != 1 || !actions[0].Matches("patch", "configmaps") {
+		t.Fatalf("save issued unexpected API calls: %v", actions)
+	}
+	var patch struct{ Metadata metav1.ObjectMeta }
+	if err := json.Unmarshal(actions[0].(ktesting.PatchAction).GetPatch(), &patch); err != nil || patch.Metadata.UID != cm.UID || patch.Metadata.ResourceVersion != cm.ResourceVersion {
+		t.Fatalf("patch did not guard the observed marker: %+v %v", patch, err)
+	}
+}
 
 func TestSpaceConfigPersistsInConfigMapInBothModes(t *testing.T) {
 	for _, shared := range []string{"", "workloads"} {
@@ -40,6 +87,10 @@ func TestSpaceConfigPersistsInConfigMapInBothModes(t *testing.T) {
 			if _, err := client.Clientset.CoreV1().ConfigMaps(cm.Namespace).Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
 				t.Fatal(err)
 			}
+			maintenance := config.SpaceMaintenance{NoncompliantSince: 1234, Apps: map[string]config.MaintenanceTimes{"api": {CriticalSince: 5678}}}
+			if err := r.SetSpaceMaintenance(ctx, "team", maintenance); err != nil {
+				t.Fatal(err)
+			}
 			settings.Admins.Users = []string{"owner@example.com"}
 			settings.Developers.Groups = []string{"team"}
 			settings.Domains = []string{}
@@ -53,6 +104,9 @@ func TestSpaceConfigPersistsInConfigMapInBothModes(t *testing.T) {
 			got, err := NewRuntime(client, opts).SpaceConfig(ctx, "team")
 			if err != nil || !reflect.DeepEqual(got, settings) {
 				t.Fatalf("settings changed after re-ensure/restart: %+v, %v", got, err)
+			}
+			if state, err := NewRuntime(client, opts).SpaceMaintenance(ctx, "team"); err != nil || !reflect.DeepEqual(state, maintenance) {
+				t.Fatalf("maintenance changed after settings update/restart: %+v, %v", state, err)
 			}
 			cm, _ = client.Clientset.CoreV1().ConfigMaps(r.ns("team")).Get(ctx, cm.Name, metav1.GetOptions{})
 			if cm.Data["unrelated"] != "keep" {

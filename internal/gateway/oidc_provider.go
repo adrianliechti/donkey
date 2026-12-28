@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -16,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
@@ -30,6 +32,7 @@ const (
 	purposeOIDCAccess  = "donkey/oidc-access/v1"
 	purposeOIDCRefresh = "donkey/oidc-refresh/v1"
 	oidcKeyLifetime    = 30 * 24 * time.Hour
+	oidcKeyRetention   = oidcKeyLifetime + oauthAccessTokenTTL + 5*time.Minute
 )
 
 type oidcSigningKey struct {
@@ -122,7 +125,7 @@ func oidcStorageError(w http.ResponseWriter, err error) {
 func ensureOIDCKeys(state *oidcProviderState) error {
 	now := time.Now()
 	state.Keys = slices.DeleteFunc(state.Keys, func(k oidcSigningKey) bool {
-		return now.After(time.Unix(k.Created, 0).Add(oidcKeyLifetime + oauthAccessTokenTTL + 5*time.Minute))
+		return !now.Before(time.Unix(k.Created, 0).Add(oidcKeyRetention))
 	})
 	if len(state.Keys) > 0 && now.Before(time.Unix(state.Keys[len(state.Keys)-1].Created, 0).Add(oidcKeyLifetime)) {
 		return nil
@@ -141,27 +144,64 @@ func ensureOIDCKeys(state *oidcProviderState) error {
 	return nil
 }
 
+type oidcPublicKeys struct {
+	mu    sync.Mutex
+	until time.Time
+	body  []byte
+}
+
+// Only public keys are cached. Cap freshness at the next rotation or
+// retirement so a verifier can discover a newly issued token's signing key.
+func (s *Server) publicJWKS(ctx context.Context) ([]byte, time.Time) {
+	c := &s.jwks
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if time.Now().Before(c.until) {
+		return c.body, c.until
+	}
+	until := time.Now().Add(time.Minute)
+	var body []byte
+	err := s.updateOIDCState(context.WithoutCancel(ctx), func(state *oidcProviderState) error {
+		if err := ensureOIDCKeys(state); err != nil {
+			return err
+		}
+		var keys jose.JSONWebKeySet
+		for i, key := range state.Keys {
+			keys.Keys = append(keys.Keys, key.Key.Public())
+			lifetime := oidcKeyRetention
+			if i == len(state.Keys)-1 {
+				lifetime = oidcKeyLifetime
+			}
+			if expires := time.Unix(key.Created, 0).Add(lifetime); expires.Before(until) {
+				until = expires
+			}
+		}
+		var err error
+		body, err = json.Marshal(keys)
+		return err
+	})
+	if err != nil {
+		log.Printf("OIDC public keys: %v", err)
+		body, until = nil, time.Now().Add(time.Second)
+	}
+	c.body, c.until = body, until
+	return body, until
+}
+
 func (s *Server) handleOIDCJWKS(w http.ResponseWriter, r *http.Request) {
 	if !s.onAuthorizationHost(r) {
 		http.NotFound(w, r)
 		return
 	}
 	setCORSHeaders(w.Header())
-	var keys jose.JSONWebKeySet
-	if err := s.oidcTransaction(r, func(state *oidcProviderState) error {
-		keys.Keys = nil
-		if err := ensureOIDCKeys(state); err != nil {
-			return err
-		}
-		for _, key := range state.Keys {
-			keys.Keys = append(keys.Keys, key.Key.Public())
-		}
-		return nil
-	}); err != nil {
-		oidcStorageError(w, err)
+	body, until := s.publicJWKS(r.Context())
+	if body == nil {
+		oauthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "sign-in keys are temporarily unavailable")
 		return
 	}
-	writeOAuthJSON(w, http.StatusOK, keys)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d", max(0, int(time.Until(until).Seconds()))))
+	_, _ = w.Write(body)
 }
 
 func oidcScopes(raw string) (string, bool) {

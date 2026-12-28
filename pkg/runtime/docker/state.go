@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/adrianliechti/donkey/internal/config"
+	"github.com/adrianliechti/donkey/internal/storage"
 )
 
 // Route has the same fields as Kubernetes route configuration. Docker stores
@@ -55,25 +56,12 @@ func recordName(file string) (string, bool) {
 // YAML, else the legacy JSON. A writer may replace the one with the other
 // between the two reads, so a missing JSON gets the YAML a second look.
 func readRecordFile(base string) ([]byte, error) {
-	b, err := os.ReadFile(base + recordExt)
-	if !errors.Is(err, fs.ErrNotExist) {
-		return b, err
-	}
-	if b, err = os.ReadFile(base + legacyRecordExt); !errors.Is(err, fs.ErrNotExist) {
-		return b, err
-	}
-	return os.ReadFile(base + recordExt)
+	return storage.ReadRecordFile(base + recordExt)
 }
 
-// ReadRecordFile reads a record by file path, for readers outside the
-// provider (the service proxy's configuration): a path ending in .yaml or
-// .json names the record, read with the same YAML-first fallback. Any other
-// path is read as it is.
+// ReadRecordFile opens a Docker state record by its configured path.
 func ReadRecordFile(path string) ([]byte, error) {
-	if base, ok := recordName(path); ok {
-		return readRecordFile(base)
-	}
-	return os.ReadFile(path)
+	return storage.ReadRecordFile(path)
 }
 
 func (s state) readRecord(target any, parts ...string) (bool, error) {

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/adrianliechti/donkey/internal/addons"
 	"github.com/adrianliechti/donkey/internal/config"
+	"github.com/adrianliechti/donkey/internal/servicepolicy"
 	rt "github.com/adrianliechti/donkey/pkg/runtime"
 )
 
@@ -106,6 +108,7 @@ type Options struct {
 	// AddonImages are direct repository overrides for managed services.
 	AddonImages     config.InstallAddonImages
 	CommonOfferings config.CommonOfferings
+	ServicePolicy   *servicepolicy.Policy
 	// BusyboxImage runs file browsing and volume initialization helpers.
 	BusyboxImage string
 	// PullRegistry is the same registry as the Docker daemon reaches it
@@ -153,7 +156,7 @@ func New(opts Options) (*Runtime, error) {
 		return nil, err
 	}
 	if opts.StateDir == "" {
-		opts.StateDir = "/var/lib/donkey"
+		opts.StateDir = config.DefaultStateDir
 	}
 	if opts.ServerContainer == "" {
 		opts.ServerContainer = "donkey-server"
@@ -533,6 +536,18 @@ func (r *Runtime) removeContainer(ctx context.Context, id string) error {
 // --- Apps -----------------------------------------------------------------
 
 func (r *Runtime) ListApps(ctx context.Context) ([]rt.AppRef, error) {
+	workloads, err := r.workloads(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return slices.SortedFunc(maps.Keys(workloads), func(a, b rt.AppRef) int {
+		return cmp.Or(cmp.Compare(a.Space, b.Space), cmp.Compare(a.App, b.App))
+	}), nil
+}
+
+// A parked previous container still identifies an app during rollout. Only
+// the canonical container supplies its currently deployed image.
+func (r *Runtime) workloads(ctx context.Context) (map[rt.AppRef]*container.Summary, error) {
 	list, err := r.cli.ContainerList(ctx, container.ListOptions{
 		All: true,
 		Filters: filters.NewArgs(
@@ -544,29 +559,47 @@ func (r *Runtime) ListApps(ctx context.Context) ([]rt.AppRef, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []rt.AppRef
-	seen := map[string]bool{}
-	for _, c := range list {
+	out := make(map[rt.AppRef]*container.Summary, len(list))
+	for i := range list {
+		c := &list[i]
 		space, app := c.Labels[labelSpace], c.Labels[labelApp]
 		if space == "" || app == "" || !sameIdentity(c.Labels, appLabels(space, app, roleWorkload)) {
 			continue
 		}
-		// A stopped previous container can coexist with its candidate until
-		// readiness succeeds. They are versions of one app.
-		key := space + "/" + app
-		if seen[key] {
-			continue
+		ref := rt.AppRef{Space: space, App: app}
+		if slices.Contains(c.Names, "/"+ctrName(space, app)) {
+			out[ref] = c
+		} else if _, seen := out[ref]; !seen {
+			out[ref] = nil
 		}
-		seen[key] = true
-		out = append(out, rt.AppRef{Space: space, App: app})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Space != out[j].Space {
-			return out[i].Space < out[j].Space
-		}
-		return out[i].App < out[j].App
-	})
 	return out, nil
+}
+
+func (r *Runtime) ListAppImages(ctx context.Context) (map[rt.AppRef]rt.AppImage, error) {
+	workloads, err := r.workloads(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[rt.AppRef]rt.AppImage, len(workloads))
+	for ref, c := range workloads {
+		var image rt.AppImage
+		if c != nil {
+			spec, _ := r.runRecord(ref.Space, ref.App)
+			image = r.workloadImage(c.Labels, c.Image, spec)
+		}
+		out[ref] = image
+	}
+	return out, nil
+}
+
+func (r *Runtime) workloadImage(labels map[string]string, fallback string, spec *runSpec) rt.AppImage {
+	image := r.pushRef(cmp.Or(labels[labelImage], fallback))
+	security := labels[labelSecurity]
+	if spec != nil && r.pushRef(spec.Image) == image {
+		security = spec.Security
+	}
+	return rt.AppImage{Image: image, Security: security}
 }
 
 func (r *Runtime) Status(ctx context.Context, space, app string) (*rt.AppStatus, error) {
@@ -588,24 +621,18 @@ func (r *Runtime) Status(ctx context.Context, space, app string) (*rt.AppStatus,
 	st.Found = true
 	st.UpToDate = true
 	st.WantReplica = 1
-	st.Image = info.Config.Labels[labelImage]
-	if st.Image == "" {
-		st.Image = info.Config.Image
-	}
-	st.Image = r.pushRef(st.Image)
+	spec, _ := r.runRecord(space, app)
+	image := r.workloadImage(info.Config.Labels, info.Config.Image, spec)
+	st.Image, st.Security = image.Image, image.Security
 	st.Stack = info.Config.Labels[labelStack]
-	st.Security = info.Config.Labels[labelSecurity]
 	if p, err := strconv.Atoi(info.Config.Labels[labelPort]); err == nil {
 		st.Port = int32(p)
 	}
 	st.Mode = info.Config.Labels[labelMode]
 	st.CORS = info.Config.Labels[labelCORS]
-	if spec, err := r.runRecord(space, app); err == nil && spec != nil {
+	if spec != nil {
 		st.Mode = spec.Mode
 		st.CORS = spec.CORS
-		if r.pushRef(spec.Image) == st.Image {
-			st.Security = spec.Security
-		}
 	}
 	st.Restarts = int32(info.RestartCount)
 	if info.State != nil {
@@ -848,8 +875,9 @@ func (r *Runtime) aiProxyURL() string {
 }
 
 func (r *Runtime) EnsureService(ctx context.Context, space string, spec rt.ServiceSpec) (map[string]string, map[string]any, error) {
-	unlock := r.serviceLocks.Lock(space, spec.Name)
+	unlock := r.serviceLocks.Lock(space, spec.Name, r.opts.ServicePolicy != nil)
 	defer unlock()
+
 	if err := config.ValidateServiceName(spec.Name); err != nil {
 		return nil, nil, rt.UserError{Err: err}
 	}
@@ -869,6 +897,10 @@ func (r *Runtime) EnsureService(ctx context.Context, space string, spec rt.Servi
 	}
 	desc, err := addon.Describe(ctx)
 	if err != nil {
+		return nil, nil, err
+	}
+	choice := rt.ServiceChoice{Name: spec.Name, Type: spec.Type, Descriptor: desc}
+	if err := rt.CheckServiceSelection(ctx, r, r.opts.ServicePolicy, space, []rt.ServiceChoice{choice}); err != nil {
 		return nil, nil, err
 	}
 	connection, err := r.ServiceConnection(ctx, space, spec.Name)
@@ -896,6 +928,8 @@ func (r *Runtime) EnsureService(ctx context.Context, space string, spec rt.Servi
 	}
 	var binding map[string]string
 	var params addons.Parameters
+	var workload *addons.Workload
+	var in addons.Input
 	switch {
 	case isPlugin && !spec.External:
 		binding, params, err = r.provisionPlugin(ctx, space, spec, plugin, desc, previous)
@@ -906,9 +940,6 @@ func (r *Runtime) EnsureService(ctx context.Context, space string, spec rt.Servi
 		binding, err = builtin.ExternalBinding(spec.URL)
 		if err != nil {
 			return nil, nil, rt.UserError{Err: err}
-		}
-		if err := r.state.setBinding(space, sharedOwner, spec.Name, binding); err != nil {
-			return nil, nil, err
 		}
 	default:
 		// The service takes its plain name, reachable as e.g. "postgres" the
@@ -934,7 +965,7 @@ func (r *Runtime) EnsureService(ctx context.Context, space string, spec rt.Servi
 		if err != nil {
 			return nil, nil, rt.UserError{Err: err}
 		}
-		in := addons.Input{
+		in = addons.Input{
 			Space: space, Namespace: netName(space), Name: spec.Name,
 			ImageRepository: r.opts.AddonImages.Repository(spec.Type),
 			ServiceProxyURL: r.serviceProxyURL(),
@@ -950,22 +981,22 @@ func (r *Runtime) EnsureService(ctx context.Context, space string, spec rt.Servi
 		// The unique container name works for both apps in this space and
 		// the admin server, which belongs to multiple space networks.
 		binding = rewriteBindingHost(binding, in.Name+"."+in.Namespace+".svc", ctrName(space, in.Name))
-		if err := r.state.setBinding(space, sharedOwner, spec.Name, binding); err != nil {
+		workload, err = builtin.Workload(in)
+		if err != nil {
 			return nil, nil, err
 		}
-		workload, err := builtin.Workload(in)
-		if err != nil {
+	}
+	if !isPlugin {
+		if err := r.state.writeRecord(addons.MetadataFor(desc, params), "service-metadata", space, spec.Name); err != nil {
+			return nil, nil, err
+		}
+		if err := r.state.setBinding(space, sharedOwner, spec.Name, binding); err != nil {
 			return nil, nil, err
 		}
 		if workload != nil {
 			if err := r.runService(ctx, space, spec.Name, in, workload, binding); err != nil {
 				return nil, nil, err
 			}
-		}
-	}
-	if !isPlugin || spec.External {
-		if err := r.state.writeRecord(addons.MetadataFor(desc, params), "service-metadata", space, spec.Name); err != nil {
-			return nil, nil, err
 		}
 	}
 	// Attached apps hold copies; refresh them (and restart on external
@@ -1053,6 +1084,9 @@ func (r *Runtime) runService(ctx context.Context, space, name string, in addons.
 }
 
 func (r *Runtime) AttachService(ctx context.Context, space, app, name string, binding map[string]string) (bool, error) {
+	if err := rt.CheckServiceSelection(ctx, r, r.opts.ServicePolicy, space, []rt.ServiceChoice{{Name: name, App: app}}); err != nil {
+		return false, err
+	}
 	if err := rt.CheckServiceAttachment(ctx, r, r.opts.CommonOfferings, space, app, name); err != nil {
 		return false, err
 	}
@@ -1106,7 +1140,7 @@ func dropReferences(env map[string]string, service string) bool {
 }
 
 func (r *Runtime) RemoveService(ctx context.Context, space, name string, keepData, force bool) ([]string, error) {
-	unlock := r.serviceLocks.Lock(space, name)
+	unlock := r.serviceLocks.Lock(space, name, r.opts.ServicePolicy != nil)
 	defer unlock()
 	if keepData {
 		connection, err := r.ServiceConnection(ctx, space, name)
@@ -1187,13 +1221,26 @@ func (r *Runtime) ServiceEndpoint(ctx context.Context, space, name string) (stri
 }
 
 func (r *Runtime) ListServices(ctx context.Context, space, owner string) ([]rt.ServiceBindingInfo, error) {
-	names, err := r.state.listBindings(space, owner)
+	var names []string
+	var err error
+	if owner == addons.AllOwners {
+		names, err = r.state.records("bindings", space)
+	} else {
+		names, err = r.state.listBindings(space, owner)
+	}
 	if err != nil {
 		return nil, err
 	}
 	var out []rt.ServiceBindingInfo
 	for _, name := range names {
-		data, err := r.state.binding(space, owner, name)
+		bindingOwner := owner
+		if owner == addons.AllOwners {
+			bindingOwner = sharedOwner
+			if app, service, found := strings.Cut(name, "."); found {
+				bindingOwner, name = app, service
+			}
+		}
+		data, err := r.state.binding(space, bindingOwner, name)
 		if err != nil {
 			return nil, err
 		}
@@ -1201,26 +1248,19 @@ func (r *Runtime) ListServices(ctx context.Context, space, owner string) ([]rt.S
 		if err != nil {
 			return nil, err
 		}
-		info := rt.ServiceBindingInfo{Name: name, Type: metadata.Type, Protocol: metadata.Protocol, Parameters: metadata.Parameters}
+		info := rt.ServiceBindingInfo{Owner: bindingOwner, Name: name, Type: metadata.Type, Protocol: metadata.Protocol, Parameters: metadata.Parameters}
 		for k := range data {
 			info.Keys = append(info.Keys, k)
 		}
 		sort.Strings(info.Keys)
 		out = append(out, info)
 	}
-	if owner == sharedOwner {
-		// The space's own view also shows plugin instances that have no
-		// binding yet (or any more): pending, failed and stopped ones.
-		bound := map[string]bool{}
-		for _, b := range out {
-			bound[b.Name] = true
-		}
-		unbound, err := r.unboundPluginServices(space, bound)
+	if owner == sharedOwner || owner == addons.AllOwners {
+		records, err := r.pluginServices(space)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, unbound...)
-		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+		return rt.IncludePluginServices(out, records)
 	}
 	return out, nil
 }

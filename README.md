@@ -437,6 +437,38 @@ filter for them. The API carries insights as a list of `{ kind, … }` with the
 facts behind each (`since` for unmaintained, `people` for popular) on
 `GET /v1/apps` and `/v1/fleet`. The console leaves out kinds it does not know.
 
+### Gateway maintenance page
+
+Platform admins can set three independent grace periods in **Account → Platform
+settings → Gateway maintenance page**. Each defaults to off. Set a whole number
+of days from 1 to 3650 to enable a rule, or zero to disable it.
+
+| Setting | Condition that starts the clock |
+| --- | --- |
+| `criticalDays` | The running app's scan reports at least one critical vulnerability, including a waived finding. |
+| `unmaintainedDays` | The running build qualifies for the platform's Unmaintained label. |
+| `noncompliantDays` | The service policy reports a violation in the app's space. This rule covers every app in that space. |
+
+The grace period starts when the orchestrator first observes the condition with
+the rule enabled. The timestamp survives restarts, rescans and redeploys while
+the condition persists. A confirmed fix clears it. Changing a positive grace
+period recalculates the deadline from that same observation.
+
+After the earliest deadline, authorized visitors see an owner-action page and
+API callers receive HTTP 503 with `maintenance_required`. Owners can still use
+the console to fix the app. The orchestrator checks conditions once a minute.
+The gateway picks up changes on its regular ten-second route refresh and checks
+the cached deadline in memory on app requests.
+
+For a new installation, this example enables only the critical rule. Once the
+platform settings exist, edit them in the console or with `PUT /v1/platform/settings`.
+
+```yaml
+platform:
+  gatewayMaintenance:
+    criticalDays: 30
+```
+
 ## The platform page
 
 Platform admins have a page about the installation itself: the pulse icon in
@@ -872,6 +904,68 @@ Ways in and out, all equivalent:
 - The console does the same from the space card's catalog; a service
   connected there reaches the running app immediately and survives later
   CLI deploys.
+
+### Service selection policy
+
+Define one OPA Rego v1 policy in the installation repository. Donkey evaluates
+it independently for each space. All service instances in that space count,
+including services attached to different apps and services with no attached app.
+
+```yaml
+servicePolicy:
+  regoFile: service-policy.rego
+  offerings:
+    postgres: {tags: [C4, read, write], authorization: shared}
+
+proxyServices:
+  - name: case-files
+    targetUrl: https://cases.example.org
+    tags: [C4, read]
+    authorization: delegated
+```
+
+Apply these settings with `donkey server install -f server.yaml`. The installer
+resolves `regoFile` relative to that file. An inline multiline `rego` field also
+works. Set tags and authorization directly on a proxy, or use the canonical
+catalog ID in `servicePolicy.offerings` for a built-in, proxy or plugin.
+Tags are additive. Two explicit authorization declarations must agree.
+
+The sample allows C1–C4 readers alongside a C4 writer. Adding a C2 writer
+to the same space is denied whichever service came first. Another space
+can still select that C2 writer. A second rule identifies `case-files` by
+offering ID and requires every writer in its space to check delegated
+permissions, which excludes shared-credential Postgres even at C4.
+[Example rules](examples/service-policy.rego) · [Runnable proxy installation](examples/service-policy/README.md)
+
+Define `deny contains message if { ... }` in `package donkey.services`.
+An empty set allows the selection. Rego receives `input.space` and
+`input.services`, one entry per instance name in the proposed space inventory.
+
+| Service field | Value available to Rego |
+| --- | --- |
+| `id` | Canonical catalog offering ID, including built-in, proxy and plugin offerings. |
+| `name` | Instance name in this space. Multiple instances can use the same offering ID. |
+| `tags` | Case-sensitive union of catalog tags and operator-supplied tags. |
+| `authorization` | Operator-declared `delegated`, `shared`, or `unknown` (default). |
+| `protocol`, `category` | Values published in the offering descriptor. |
+
+Label an offering `delegated` when its backend checks the caller’s permissions.
+For a delegated proxy, the caller supplies an Authorization header and the
+upstream enforces it. Include both `read` and `write` when the binding permits
+both. Binding secrets, upstream URLs and request headers stay out of Rego input.
+
+After a policy change, an existing space whose services violate the new rules is
+marked **Noncompliant** on its overview, with the reasons from Rego. Existing
+connections keep working, and owners can redeploy apps that reuse them. Creating
+or changing a service and connecting an additional app must pass the current
+policy. Project review includes the selections from every sibling app. A failed
+evaluation reports an unknown status and blocks new choices.
+
+Owners can always disconnect or remove a service. Disconnecting keeps the
+service in the space. Removing it releases its place in the inventory. An
+installation can opt into the [gateway maintenance page](#gateway-maintenance-page)
+to pause traffic after a space has remained noncompliant for a configured period.
+Network access outside Donkey’s service catalog has its own controls.
 
 **OpenAI and Exa for apps.** Register an addon plugin that offers protocol
 `openai` or `exa`. The plugin may use those same names as offering IDs.

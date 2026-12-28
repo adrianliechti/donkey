@@ -3,7 +3,6 @@ package kubernetes
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -50,8 +49,9 @@ func (r *Runtime) ServiceConnection(ctx context.Context, space, name string) (rt
 // provisioned in-cluster, or external as a binding-only Secret — and returns
 // its binding values.
 func (r *Runtime) EnsureService(ctx context.Context, space string, spec rt.ServiceSpec) (map[string]string, map[string]any, error) {
-	unlock := r.serviceLocks.Lock(space, spec.Name)
+	unlock := r.serviceLocks.Lock(space, spec.Name, r.opts.ServicePolicy != nil)
 	defer unlock()
+
 	ns := r.ns(space)
 	if err := config.ValidateServiceName(spec.Name); err != nil {
 		return nil, nil, rt.UserError{Err: err}
@@ -75,6 +75,10 @@ func (r *Runtime) EnsureService(ctx context.Context, space string, spec rt.Servi
 	}
 	desc, err := addon.Describe(ctx)
 	if err != nil {
+		return nil, nil, err
+	}
+	choice := rt.ServiceChoice{Name: spec.Name, Type: spec.Type, Descriptor: desc}
+	if err := rt.CheckServiceSelection(ctx, r, r.opts.ServicePolicy, space, []rt.ServiceChoice{choice}); err != nil {
 		return nil, nil, err
 	}
 	connection, err := r.ServiceConnection(ctx, space, spec.Name)
@@ -238,6 +242,9 @@ func (r *Runtime) addonImagePullCredentials(image string) (*imagePullCredentials
 
 func (r *Runtime) AttachService(ctx context.Context, space, app, name string, binding map[string]string) (bool, error) {
 	defer r.InvalidateAppSummaries()
+	if err := rt.CheckServiceSelection(ctx, r, r.opts.ServicePolicy, space, []rt.ServiceChoice{{Name: name, App: app}}); err != nil {
+		return false, err
+	}
 	if err := rt.CheckServiceAttachment(ctx, r, r.opts.CommonOfferings, space, app, name); err != nil {
 		return false, err
 	}
@@ -269,7 +276,7 @@ func (r *Runtime) DetachService(ctx context.Context, space, app, name string) er
 
 func (r *Runtime) RemoveService(ctx context.Context, space, name string, keepData, force bool) ([]string, error) {
 	defer r.InvalidateAppSummaries()
-	unlock := r.serviceLocks.Lock(space, name)
+	unlock := r.serviceLocks.Lock(space, name, r.opts.ServicePolicy != nil)
 	defer unlock()
 	if keepData {
 		connection, err := r.ServiceConnection(ctx, space, name)
@@ -329,28 +336,17 @@ func (r *Runtime) ServiceEndpoint(ctx context.Context, space, name string) (stri
 }
 
 func (r *Runtime) ListServices(ctx context.Context, space, owner string) ([]rt.ServiceBindingInfo, error) {
-	app := owner
-	if owner == addons.SharedOwner {
-		app = ""
-	}
-	bindings, err := r.c.ListAddonBindings(ctx, r.ns(space), space, app)
-	if err != nil {
-		return nil, err
-	}
-	if app == "" {
-		// The space's own view also shows plugin instances that have no
-		// binding yet (or any more): pending, failed and stopped ones.
-		bound := map[string]bool{}
-		for _, b := range bindings {
-			bound[b.Name] = true
-		}
-		unbound, err := r.unboundPluginServices(ctx, space, bound)
+	if owner == addons.SharedOwner || owner == addons.AllOwners {
+		inventories, err := r.serviceInventories(ctx, space, owner)
 		if err != nil {
 			return nil, err
 		}
-		bindings = append(bindings, unbound...)
-		sort.Slice(bindings, func(i, j int) bool { return bindings[i].Name < bindings[j].Name })
-		return bindings, nil
+		inventory := inventories[space]
+		return inventory.Bindings, inventory.Err
+	}
+	bindings, err := r.c.ListAddonBindings(ctx, r.ns(space), space, owner)
+	if err != nil {
+		return nil, err
 	}
 	shared, err := r.c.ListAddonBindings(ctx, r.ns(space), space, "")
 	if err != nil {
@@ -366,6 +362,59 @@ func (r *Runtime) ListServices(ctx context.Context, space, owner string) ([]rt.S
 		}
 	}
 	return bindings, nil
+}
+
+func (r *Runtime) ListServiceInventories(ctx context.Context) (map[string]rt.ServiceInventory, error) {
+	return r.serviceInventories(ctx, "", addons.AllOwners)
+}
+
+// The portal reads one space; reconciliation reads every workload space in
+// the same list. Credentials are used only to recognize legacy binding types.
+func (r *Runtime) serviceInventories(ctx context.Context, onlySpace, owner string) (map[string]rt.ServiceInventory, error) {
+	namespaces := r.workloadNamespaces()
+	spaceSelector := manifests.LabelSpace
+	if onlySpace != "" {
+		namespaces = []string{r.ns(onlySpace)}
+		spaceSelector += "=" + onlySpace
+	}
+	selector := fmt.Sprintf("%s=%s,%s,%s in (%s,%s),%s", manifests.LabelInstallation, r.c.installation(), spaceSelector, manifests.LabelRole, manifests.RoleBinding, manifests.RoleProvisioning, manifests.LabelAddon)
+	inventories := map[string]rt.ServiceInventory{}
+	provisioning := map[string][]*addons.Provisioning{}
+	for _, ns := range namespaces {
+		secrets, err := r.c.Clientset.CoreV1().Secrets(ns).List(ctx, metav1.ListOptions{LabelSelector: selector})
+		if err != nil {
+			return nil, err
+		}
+		for i := range secrets.Items {
+			sec := &secrets.Items[i]
+			space := sec.Labels[manifests.LabelSpace]
+			if !config.ValidName(space) || sec.Namespace != r.ns(space) {
+				continue
+			}
+			inventory := inventories[space]
+			switch sec.Labels[manifests.LabelRole] {
+			case manifests.RoleBinding:
+				if b, ok := r.c.bindingInfo(sec, space, owner); ok {
+					inventory.Bindings = append(inventory.Bindings, b)
+				}
+			case manifests.RoleProvisioning:
+				p, err := r.decodePluginState(sec, space, sec.Labels[manifests.LabelAddon])
+				if err != nil {
+					inventory.Err = err
+				} else {
+					provisioning[space] = append(provisioning[space], p)
+				}
+			}
+			inventories[space] = inventory
+		}
+	}
+	for space, inv := range inventories {
+		if inv.Err == nil {
+			inv.Bindings, inv.Err = rt.IncludePluginServices(inv.Bindings, provisioning[space])
+			inventories[space] = inv
+		}
+	}
+	return inventories, nil
 }
 
 func (r *Runtime) serviceProxyURL() string {

@@ -26,6 +26,29 @@ type fleetCache struct {
 
 var _ rt.AppSummaryProvider = (*Runtime)(nil)
 
+func (r *Runtime) ListAppImages(ctx context.Context) (map[rt.AppRef]rt.AppImage, error) {
+	out := map[rt.AppRef]rt.AppImage{}
+	for _, ns := range r.workloadNamespaces() {
+		deps, err := r.c.Clientset.AppsV1().Deployments(ns).List(ctx, r.workloadSelector(manifests.RoleWorkload))
+		if err != nil {
+			return nil, err
+		}
+		for i := range deps.Items {
+			dep := &deps.Items[i]
+			ref := rt.AppRef{Space: dep.Labels[manifests.LabelSpace], App: dep.Labels[manifests.LabelApp]}
+			if dep.Name == r.name(ref.Space, ref.App) && r.fleetObjectOwned(dep.ObjectMeta, ref, manifests.RoleWorkload) && dep.DeletionTimestamp == nil {
+				status := deploymentStatus(dep)
+				out[ref] = rt.AppImage{Image: status.Image, Security: status.Security}
+			}
+		}
+	}
+	return out, nil
+}
+
+func (r *Runtime) workloadSelector(role string) metav1.ListOptions {
+	return metav1.ListOptions{LabelSelector: fmt.Sprintf("%s=%s,%s,%s=%s", manifests.LabelInstallation, r.c.installation(), manifests.LabelApp, manifests.LabelRole, role)}
+}
+
 // AppSummaries makes five lists per sweep namespace, regardless of app count.
 // Only display values survive the read: no Secret data or management policies
 // enter this cache. A lock coalesces concurrent portal refreshes, including the
@@ -72,10 +95,7 @@ func cloneAppSummaries(apps []rt.AppSummary) []rt.AppSummary {
 
 func (r *Runtime) readAppSummaries(ctx context.Context) ([]rt.AppSummary, error) {
 	var result []rt.AppSummary
-	installation := fmt.Sprintf("%s=%s", manifests.LabelInstallation, r.c.installation())
-	selector := func(role string) metav1.ListOptions {
-		return metav1.ListOptions{LabelSelector: installation + "," + manifests.LabelApp + "," + manifests.LabelRole + "=" + role}
-	}
+	selector := r.workloadSelector
 	for _, ns := range r.workloadNamespaces() {
 		deps, err := r.c.Clientset.AppsV1().Deployments(ns).List(ctx, selector(manifests.RoleWorkload))
 		if err != nil {

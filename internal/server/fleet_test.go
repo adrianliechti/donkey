@@ -133,9 +133,16 @@ func TestFleetCacheIsSharedAcrossUsersAndInvalidatedByWrites(t *testing.T) {
 	if _, err := f.typed.AppsV1().Deployments(dep.Namespace).Update(context.Background(), dep, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	req = httptest.NewRequest(http.MethodPost, "/v1/spaces/team-0/service-options", strings.NewReader(`{"selected":[],"candidates":[]}`))
+	asAdmin(t, req)
+	rec = httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("service preview: %d %s", rec.Code, rec.Body.String())
+	}
 	f.get(t, "/v1/fleet", &fleet)
 	if fleet.Apps[0].Image != "example/app:v1" {
-		t.Fatal("fixture did not exercise a warm cache")
+		t.Fatal("a read-only service preview invalidated the fleet snapshot")
 	}
 	req = httptest.NewRequest(http.MethodPost, "/v1/spaces/team-0/apps/app-0/restart", nil)
 	asAdmin(t, req)
