@@ -139,6 +139,52 @@ func TestMachineAddressLeadsOnlyTheOwnerIn(t *testing.T) {
 	}
 }
 
+func TestMachineLocalFrame(t *testing.T) {
+	s, seen := machineGateway(t)
+	s.cfg.ServerHost = s.cfg.Domain
+	s.cfg.LocalFrameHost = s.cfg.Domain + ":8443"
+	handler := s.handler()
+	origin := "https://" + s.cfg.LocalFrameHost
+	for _, tc := range []struct {
+		name, subject string
+		origins       []string
+		want          int
+	}{
+		{"navigation", testMachineOwner, nil, http.StatusOK},
+		{"same origin", testMachineOwner, []string{origin}, http.StatusOK},
+		{"owner's console", testMachineOwner, []string{"https://" + s.cfg.Domain}, http.StatusForbidden},
+		{"wrong port", testMachineOwner, []string{"https://example.com:8444"}, http.StatusForbidden},
+		{"untrusted origin", testMachineOwner, []string{"https://other.example.com"}, http.StatusForbidden},
+		{"duplicate origin", testMachineOwner, []string{origin, origin}, http.StatusForbidden},
+		{"anonymous", "", nil, http.StatusUnauthorized},
+		{"stranger", "someone-else", []string{origin}, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := machineRequest(t, tc.subject, "person@example.com", nil)
+			r.Host = s.cfg.LocalFrameHost
+			for _, o := range tc.origins {
+				r.Header.Add("Origin", o)
+			}
+			w := httptest.NewRecorder()
+			before := len(*seen)
+			handler.ServeHTTP(w, r)
+			if w.Code != tc.want || (len(*seen) > before) != (tc.want == http.StatusOK) {
+				t.Fatalf("status = %d, want %d, backend requests = %d", w.Code, tc.want, len(*seen)-before)
+			}
+			if tc.want != http.StatusOK {
+				return
+			}
+			h := (*seen)[before]
+			if len(tc.origins) > 0 && h.Get("Origin") != "https://"+testMachineHost {
+				t.Errorf("backend origin = %q", h.Get("Origin"))
+			}
+			if h.Get("Authorization") != "" || h.Get(config.MachineGuardHeader) != config.MachineGuardToken(testKey, testMachineID) {
+				t.Error("unexpected credentials sent to the machine")
+			}
+		})
+	}
+}
+
 // Every machine answers on the one address. Which of them a request reaches
 // is decided by who is signed in, and by nothing the request says.
 func TestMachinesShareOneAddress(t *testing.T) {

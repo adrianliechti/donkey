@@ -337,11 +337,11 @@ export function MachineView() {
             opened. */}
         <iframe
           key={`${started}/${agent}`}
-          src={machine.url}
+          src={machine.frameUrl ?? machine.url}
           title="Wingman, in your machine"
           inert={menuOpen || choosing || confirm !== null}
           className="min-h-0 w-full flex-1 border-0"
-          allow="clipboard-read; clipboard-write; fullscreen"
+          allow={`clipboard-read; clipboard-write; fullscreen${machine.voiceEnabled ? '; microphone' : ''}`}
           referrerPolicy="no-referrer"
         />
         {dialogs}

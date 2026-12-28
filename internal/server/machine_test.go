@@ -164,6 +164,16 @@ var (
 	machineAdmin    = identity.Identity{Subject: "sub-root", Email: "root@example.com"}
 )
 
+func TestMachineVoicePermission(t *testing.T) {
+	s, _ := machineTestServer()
+	for mode, allowed := range map[string]bool{"": true, "off": false, "false": false, "on": true} {
+		s.cfg.Machines.Wingman.Voice = mode
+		if got := s.machineResponse(&runtime.MachineStatus{State: runtime.MachineRunning}); got.VoiceEnabled != allowed {
+			t.Errorf("voice %q: microphone allowed = %v, want %v", mode, got.VoiceEnabled, allowed)
+		}
+	}
+}
+
 // The whole life of a machine, as its owner drives it from the console.
 func TestMachineLifecycle(t *testing.T) {
 	s, machines := machineTestServer()
@@ -424,6 +434,18 @@ func TestConsoleFramePolicy(t *testing.T) {
 	}
 	if got := policy(); !strings.HasSuffix(got, "; frame-src https://machine.example.com") || !strings.Contains(got, "frame-ancestors 'none'") {
 		t.Fatalf("policy = %q", got)
+	}
+	s.cfg.Domain = "apps.localhost"
+	st := &runtime.MachineStatus{State: runtime.MachineRunning, Host: config.MachineHost(s.cfg.Domain)}
+	if got := s.machineResponse(st); got.FrameURL != "" || got.URL != "https://machine.apps.localhost" {
+		t.Fatalf("unexpected default machine URLs: %+v", got)
+	}
+	s.cfg.Machines.LocalFramePort = "8443"
+	if got := s.machineResponse(st); got.FrameURL != "https://apps.localhost:8443" || got.URL != "https://machine.apps.localhost" || got.Outdated {
+		t.Fatalf("unexpected local machine URLs: %+v", got)
+	}
+	if got := policy(); !strings.HasSuffix(got, "; frame-src https://apps.localhost:8443") || !strings.Contains(got, "frame-ancestors 'none'") {
+		t.Fatalf("local frame policy = %q", got)
 	}
 	s.cfg.Machines = config.MachineSettings{}
 	if got := policy(); strings.Contains(got, "frame-src") {

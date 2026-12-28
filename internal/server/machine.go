@@ -33,6 +33,8 @@ type MachineResponse struct {
 	// installation's one address for machines, which leads each person to
 	// their own.
 	URL string `json:"url,omitempty"`
+	// FrameURL is a separate origin for the embedded view on local Docker.
+	FrameURL string `json:"frameUrl,omitempty"`
 	// StartedAt is when the running container came up (RFC 3339).
 	StartedAt string `json:"startedAt,omitempty"`
 	Restarts  int32  `json:"restarts,omitempty"`
@@ -48,6 +50,8 @@ type MachineResponse struct {
 	// Egress is restricted or open: whether a machine reaches the control
 	// plane only, or the network at large.
 	Egress string `json:"egress,omitempty"`
+	// VoiceEnabled lets the console offer the machine microphone access.
+	VoiceEnabled bool `json:"voiceEnabled,omitempty"`
 	// IdleMinutes is how long a machine may go unused before it is stopped;
 	// absent where machines run until their owners stop them.
 	IdleMinutes int `json:"idleMinutes,omitempty"`
@@ -134,10 +138,11 @@ func (s *Server) machineResponse(st *runtime.MachineStatus) MachineResponse {
 	settings := s.cfg.Machines
 	resp := MachineResponse{
 		Enabled: true, Allowed: true,
-		State:       string(st.State),
-		Egress:      settings.EgressMode(),
-		IdleMinutes: int(settings.IdleTimeout().Minutes()),
-		Storage:     settings.StorageSize(), CPU: settings.CPULimit(), Memory: settings.MemoryLimit(),
+		State:        string(st.State),
+		Egress:       settings.EgressMode(),
+		VoiceEnabled: settings.Wingman.VoiceEnabled(),
+		IdleMinutes:  int(settings.IdleTimeout().Minutes()),
+		Storage:      settings.StorageSize(), CPU: settings.CPULimit(), Memory: settings.MemoryLimit(),
 		Restarts: st.Restarts, Message: st.Message,
 	}
 	if resp.State == "" {
@@ -151,6 +156,9 @@ func (s *Server) machineResponse(st *runtime.MachineStatus) MachineResponse {
 		host := config.MachineHost(s.cfg.Domain)
 		if st.Host != "" {
 			resp.URL = s.cfg.Scheme() + "://" + host
+			if frame := settings.LocalFrameHost(s.cfg.Domain); frame != "" {
+				resp.FrameURL = s.cfg.Scheme() + "://" + frame
+			}
 		}
 		resp.Outdated = st.Image != "" && st.Image != settings.Image || st.Host != "" && st.Host != host
 		if !st.SignInExpires.IsZero() {

@@ -1192,6 +1192,8 @@ export interface Machine {
   state: MachineState
   /** Where the machine's own interface answers while it runs. */
   url?: string
+  /** A separate port for the embedded view on local Docker. */
+  frameUrl?: string
   startedAt?: string
   restarts?: number
   /** Why it is slow to start, or failing. */
@@ -1202,6 +1204,8 @@ export interface Machine {
   outdated?: boolean
   /** Whether a machine reaches the control plane only, or the network at large. */
   egress?: 'restricted' | 'open'
+  /** The embedded workspace can request microphone access. */
+  voiceEnabled?: boolean
   /** Minutes a machine may go unused before it stops; absent where it never does. */
   idleMinutes?: number
   /**

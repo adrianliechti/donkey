@@ -70,7 +70,10 @@ func TestMachineDocker(t *testing.T) {
 		Token: "sealed-sign-in", SignInExpires: time.Now().Add(time.Hour),
 		GuardToken: "the-gateways-credential", ControlToken: "the-control-planes-credential",
 		AIToken: "dkm_e2e", Model: "test-model",
-		Settings: config.MachineSettings{Image: image, CPU: "1", Memory: "1Gi", SkillsDir: skills},
+		Settings: config.MachineSettings{
+			Image: image, CPU: "1", Memory: "1Gi", SkillsDir: skills,
+			Wingman: config.WingmanSettings{Browser: "off", Voice: "off", Relay: "off"},
+		},
 	}
 
 	// run executes a command inside the machine, as the machine's own user.
@@ -234,6 +237,17 @@ func TestMachineDocker(t *testing.T) {
 		open(t, `{"folder":"project"}`, "project")
 		if answer, _ := control(t, spec.ControlToken, ""); !strings.Contains(answer, `"folders":[{"name":"project"`) {
 			t.Errorf("the folder used last is not listed first: %s", answer)
+		}
+	})
+
+	t.Run("the workspace honors the installation's Wingman switches", func(t *testing.T) {
+		info := agent(t)
+		if !strings.Contains(info, `"browser":false`) || strings.Contains(info, `"relay":true`) {
+			t.Errorf("unexpected workspace features: %s", info)
+		}
+		out, _ := run(t, `tr '\0' '\n' < /proc/$(pgrep -o -x wingman)/environ | grep -E '^WINGMAN_(VOICE|BROWSER|RELAY|SHELL|DISABLE_SHELL)=' | sort`)
+		if out != "WINGMAN_BROWSER=off\nWINGMAN_RELAY=off\nWINGMAN_VOICE=off" {
+			t.Errorf("Wingman switches: %s", out)
 		}
 	})
 

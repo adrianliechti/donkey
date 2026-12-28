@@ -14,18 +14,20 @@
 ARG GO_IMAGE=golang:1-bookworm
 ARG NODE_IMAGE=node:24-bookworm-slim
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.7
+ARG WINGMAN_SOURCE=release
 
 # Both Go programs are static and cross-compile, so they are built once on
 # the builder's own architecture for whichever platform is asked for.
-FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS compiler
 ARG TARGETOS
 ARG TARGETARCH
-ARG VERSION=dev
-# Resolve the latest coding agent by default; releases can pin the tested version.
-# Refresh Docker's build cache to pick up a newer release when using latest.
-ARG WINGMAN_VERSION=latest
 ENV CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH
 
+# Published images use the Go module. Local builds can supply an independent
+# checkout without adding it to Donkey's build context or changing go.mod.
+FROM compiler AS wingman-release
+# Wingman #81 introduced the browser, voice and relay switches.
+ARG WINGMAN_VERSION=v0.25.4-0.20261228125049-a7e288c518cf
 # `go install` puts a cross-compiled binary in a folder named after its
 # platform and a native one beside it, so it is picked up wherever it landed.
 RUN --mount=type=cache,target=/go/pkg/mod \
@@ -35,6 +37,22 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     && mkdir -p /out \
     && cp "$(find /go/bin -type f -name wingman | head -n 1)" /out/wingman
 
+FROM compiler AS wingman-local
+WORKDIR /wingman
+COPY --from=wingman-src go.mod go.sum ./
+COPY --from=wingman-src cmd/ ./cmd/
+COPY --from=wingman-src internal/ ./internal/
+COPY --from=wingman-src pkg/ ./pkg/
+# Wingman embeds the compiled UI in server/static.
+COPY --from=wingman-src --exclude=ui server/ ./server/
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go build -trimpath -ldflags "-s -w" -o /out/wingman ./cmd/wingman
+
+FROM wingman-${WINGMAN_SOURCE} AS wingman
+
+FROM compiler AS build
+ARG VERSION=dev
 WORKDIR /src
 COPY go.mod go.sum ./
 # The public addon API is its own module, resolved through a replace directive.
@@ -73,7 +91,7 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack
 COPY --from=uv /uv /uvx /usr/local/bin/
 
-COPY --from=build --chmod=0755 /out/wingman /usr/local/bin/wingman
+COPY --from=wingman --chmod=0755 /out/wingman /usr/local/bin/wingman
 COPY --from=build --chmod=0755 /out/donkey /usr/local/bin/donkey
 
 # The machine's one user. The number is the contract: the runtime runs the

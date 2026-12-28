@@ -152,6 +152,7 @@ func MachineEnv(spec MachineSpec, apiURL, aiURL, packagesURL string) map[string]
 		"DONKEY_SERVER_URL": apiURL,
 		"DONKEY_TOKEN":      spec.Token,
 	}
+	maps.Copy(env, spec.Settings.Wingman.Env())
 	if idle := spec.Settings.IdleTimeout(); idle > 0 {
 		// The machine knows best whether it is in use, so it is the one that
 		// asks to be stopped — with its owner's sign-in, like any other stop.

@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -94,6 +96,10 @@ func TestMachineSettings(t *testing.T) {
 		"idle without an image":     {Idle: "2h"},
 		"skills without an image":   {SkillsConfigMap: "company-skills"},
 		"skills ConfigMap name":     {Image: "machine:1", SkillsConfigMap: "Company Skills"},
+		"wingman without an image":  {Wingman: WingmanSettings{Voice: "off"}},
+		"voice":                     {Image: "machine:1", Wingman: WingmanSettings{Voice: "view"}},
+		"browser":                   {Image: "machine:1", Wingman: WingmanSettings{Browser: "veiw"}},
+		"relay":                     {Image: "machine:1", Wingman: WingmanSettings{Relay: "view"}},
 	} {
 		if err := bad.Validate(); err == nil {
 			t.Errorf("%s: accepted %+v", name, bad)
@@ -120,13 +126,68 @@ func TestMachineSettings(t *testing.T) {
 		}
 	}
 	full := MachineSettings{Image: "machine:1", Storage: "20Gi", StorageClass: "fast", CPU: "500m", Memory: "2Gi", Egress: "open", Idle: "2h",
-		SkillsConfigMap: "company-skills", SkillsDir: "/srv/donkey/skills"}
+		SkillsConfigMap: "company-skills", SkillsDir: "/srv/donkey/skills",
+		Wingman: WingmanSettings{Voice: "on", Browser: "view", Relay: "off"}}
 	if err := full.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	env := full.Env()
 	if got := MachineSettingsFromEnv(func(key string) string { return env[key] }); got != full {
 		t.Fatalf("round trip = %+v, want %+v", got, full)
+	}
+}
+
+func TestMachineLocalFramePort(t *testing.T) {
+	m := MachineSettings{Image: "machine:1", LocalFramePort: "8443"}
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if m.ValidateRuntime("docker") != nil || m.ValidateRuntime("kubernetes") == nil {
+		t.Fatal("the local frame port must be specific to Docker")
+	}
+	if got := m.LocalFrameHost("apps.localhost"); got != "apps.localhost:8443" {
+		t.Errorf("local frame host = %q", got)
+	}
+	for _, domain := range []string{"example.com", "apps.localhost.example.com", "notlocalhost"} {
+		if got := m.LocalFrameHost(domain); got != "" {
+			t.Errorf("local frame enabled for %q", domain)
+		}
+	}
+	for _, port := range []string{"0", "443", "65536", "08443", "+8443", "8443/path", "8443:8443"} {
+		m.LocalFramePort = port
+		if m.Validate() == nil || m.LocalFrameHost("apps.localhost") != "" {
+			t.Errorf("accepted invalid local frame port %q", port)
+		}
+	}
+}
+
+func TestMachineWingmanInstallFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.yaml")
+	write := func(settings string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("machines:\n  image: machine:1\n  wingman: "+settings+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, settings := range []string{`{voice: off, browser: view, relay: on}`, `{voice: "off", browser: view, relay: "on"}`} {
+		write(settings)
+		in, err := LoadInstallFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := in.Machines.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		env := in.Machines.Env()
+		w := MachineSettingsFromEnv(func(k string) string { return env[k] }).Wingman
+		got := w.Env()
+		if w.VoiceEnabled() || got["WINGMAN_VOICE"] != "off" || got["WINGMAN_BROWSER"] != "view" || got["WINGMAN_RELAY"] != "on" {
+			t.Errorf("%s reached the workspace as %v", settings, got)
+		}
+	}
+	write("{shell: off}")
+	if _, err := LoadInstallFile(path); err == nil || !strings.Contains(err.Error(), "shell") {
+		t.Errorf("a shell switch should be rejected, got %v", err)
 	}
 }
 

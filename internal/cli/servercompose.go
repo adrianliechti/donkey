@@ -85,7 +85,7 @@ func renderDockerBundle(settings *config.InstallFile) (map[string]bundleFile, er
 	}
 	bundledRegistry := renderSettings.Registry.URL == ""
 	if bundledRegistry {
-		renderSettings.Registry.URL = dockerRegistryName + ":5000/donkey"
+		renderSettings.Registry.URL = dockerBundledRegistry
 		renderSettings.Registry.Insecure = true
 	}
 	if err := validateDockerSettings(renderSettings); err != nil {
@@ -316,6 +316,11 @@ func dockerComposeFiles(settings *config.InstallFile, bundledRegistry bool) (map
 		"DONKEY_TELEMETRY_OTLP_ENDPOINT": "http://" + dockerTelemetryName + ":4318",
 	}
 	addComposeProxyEnv(gatewayEnv, settings.Build.Proxy)
+	gatewayPorts := []string{"80:8090", "443:8443"}
+	if port := settings.Machines.LocalFramePort; port != "" {
+		gatewayEnv["DONKEY_MACHINE_LOCAL_FRAME_PORT"] = port
+		gatewayPorts = append(gatewayPorts, "127.0.0.1:"+port+":8443")
+	}
 
 	aiEnv := map[string]string{
 		"DONKEY_RUNTIME":   "docker",
@@ -393,7 +398,7 @@ func dockerComposeFiles(settings *config.InstallFile, bundledRegistry bool) (map
 		"gateway": {
 			Image: settings.Image, ContainerName: dockerGatewayName, Command: []string{"gateway"},
 			Environment: gatewayEnv, Volumes: []string{"data:" + dockerDataDir},
-			Ports: []string{"80:8090", "443:8443"}, Restart: "unless-stopped",
+			Ports: gatewayPorts, Restart: "unless-stopped",
 			DependsOn: map[string]composeDependency{
 				"server":    {Condition: "service_started"},
 				"telemetry": {Condition: "service_healthy"},

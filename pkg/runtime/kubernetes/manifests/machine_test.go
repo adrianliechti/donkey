@@ -16,6 +16,17 @@ import (
 
 const testMachine = "m0123456789abcdef"
 
+func TestMachineControlPlaneSettings(t *testing.T) {
+	settings := config.MachineSettings{
+		Image: "machine:1", Idle: "2h", SkillsConfigMap: "company-skills",
+		Wingman: config.WingmanSettings{Voice: "off", Browser: "view", Relay: "off"},
+	}
+	env := envByName(corev1.Container{Env: controlPlaneEnv(SystemInput{Machines: settings}, 8088)})
+	if got := config.MachineSettingsFromEnv(func(key string) string { return env[key].Value }); got != settings {
+		t.Errorf("machine settings at the control plane = %+v, want %+v", got, settings)
+	}
+}
+
 func machineInput() MachineInput {
 	return MachineInput{
 		ID:              testMachine,

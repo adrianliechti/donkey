@@ -282,6 +282,9 @@ func (s *Server) routes() http.Handler {
 	frames := ""
 	if s.cfg.Machines.Enabled() {
 		frames = s.cfg.Scheme() + "://" + config.MachineHost(s.cfg.Domain)
+		if frame := s.cfg.Machines.LocalFrameHost(s.cfg.Domain); frame != "" {
+			frames = s.cfg.Scheme() + "://" + frame
+		}
 	}
 	mux.Handle("/", uiHandler(frames))
 

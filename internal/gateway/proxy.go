@@ -42,7 +42,28 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /oauth2/cli", s.startCLILogin)
 	mux.HandleFunc("GET /oauth2/logout", s.handleLogout)
 	mux.HandleFunc("/", s.serveApp)
-	return mux
+	if s.cfg.LocalFrameHost == "" {
+		return mux
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Host, s.cfg.LocalFrameHost) {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		// The extra loopback port is a distinct origin. Check the original
+		// origin before translating it for the machine's own guard, including
+		// on WebSocket upgrades. Route every path here to the owner's machine.
+		host := s.cfg.machineHost()
+		if origins := r.Header.Values("Origin"); len(origins) > 0 {
+			if len(origins) != 1 || origins[0] != "https://"+s.cfg.LocalFrameHost {
+				http.Error(w, "cross-origin request denied", http.StatusForbidden)
+				return
+			}
+			r.Header.Set("Origin", "https://"+host)
+		}
+		r.Host = host
+		s.serveApp(w, r)
+	})
 }
 
 func (s *Server) serveApp(w http.ResponseWriter, r *http.Request) {

@@ -1,12 +1,14 @@
 package config
 
 import (
+	"cmp"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -100,6 +102,74 @@ type MachineSettings struct {
 	// folder per skill as agents take them (<skill>/SKILL.md, with whatever
 	// else the skill brings). It is mounted into every machine, read only.
 	SkillsDir string `json:"skillsDir,omitempty"`
+	// Wingman controls the agent and workspace on each machine.
+	Wingman WingmanSettings `json:"wingman,omitzero"`
+	// LocalFramePort offers a second origin on the console's own hostname.
+	// WebKit treats subdomains of .localhost as different sites, so a
+	// frame on the machine's usual host gets no session cookie.
+	LocalFramePort string `json:"localFramePort,omitempty"`
+}
+
+// WingmanSettings names the optional features of the workspace. The agent
+// needs its shell to build, test and deploy with the machine's tools.
+type WingmanSettings struct {
+	Voice   string `json:"voice,omitempty"`
+	Browser string `json:"browser,omitempty"`
+	Relay   string `json:"relay,omitempty"`
+}
+
+// YAML reads unquoted on and off as booleans. Give Wingman the same
+// spelling whether the installation quoted its values or not.
+func wingmanMode(value string) string {
+	switch value {
+	case "true":
+		return "on"
+	case "false":
+		return "off"
+	}
+	return value
+}
+
+func (w WingmanSettings) validate() error {
+	switch wingmanMode(w.Voice) {
+	case "", "on", "off":
+	default:
+		return fmt.Errorf("machines.wingman.voice must be on or off, got %q", w.Voice)
+	}
+	switch wingmanMode(w.Browser) {
+	case "", "on", "view", "off":
+	default:
+		return fmt.Errorf("machines.wingman.browser must be on, view or off, got %q", w.Browser)
+	}
+	switch wingmanMode(w.Relay) {
+	case "", "on", "off":
+	default:
+		return fmt.Errorf("machines.wingman.relay must be on or off, got %q", w.Relay)
+	}
+	return nil
+}
+
+// VoiceEnabled lets the console delegate microphone access only when
+// Wingman offers voice. The browser still asks the owner for permission.
+func (w WingmanSettings) VoiceEnabled() bool { return wingmanMode(w.Voice) != "off" }
+
+// Env enables the browser by default. Connecting a hosted machine to
+// other devices requires an explicit opt-in.
+func (w WingmanSettings) Env() map[string]string {
+	env := map[string]string{
+		"WINGMAN_VOICE":   wingmanMode(w.Voice),
+		"WINGMAN_BROWSER": cmp.Or(wingmanMode(w.Browser), "on"),
+		"WINGMAN_RELAY":   cmp.Or(wingmanMode(w.Relay), "off"),
+	}
+	// Images through Wingman v0.25.3 used separate disable flags. They
+	// can withhold the browser from the agent, but cannot hide its tab.
+	if env["WINGMAN_VOICE"] == "off" {
+		env["WINGMAN_DISABLE_VOICE"] = "1"
+	}
+	if browser := env["WINGMAN_BROWSER"]; browser == "off" || browser == "view" {
+		env["WINGMAN_DISABLE_WEBFETCH"] = "1"
+	}
+	return env
 }
 
 // What a machine may reach. Restricted is the default, and it is a decision
@@ -171,8 +241,7 @@ var cpuRE = regexp.MustCompile(`^([0-9]+(\.[0-9]+)?|[0-9]+m)$`)
 
 func (m MachineSettings) Validate() error {
 	if !m.Enabled() {
-		if m.Storage != "" || m.StorageClass != "" || m.CPU != "" || m.Memory != "" || m.Egress != "" || m.Idle != "" ||
-			m.SkillsConfigMap != "" || m.SkillsDir != "" {
+		if m != (MachineSettings{}) {
 			return fmt.Errorf("machines.image is required to turn machines on — the other machines settings do nothing without it")
 		}
 		return nil
@@ -202,7 +271,10 @@ func (m MachineSettings) Validate() error {
 	if name := m.SkillsConfigMap; name != "" && !validObjectName(name) {
 		return fmt.Errorf("machines.skillsConfigMap %q is not a ConfigMap name", name)
 	}
-	return nil
+	if m.LocalFramePort != "" && !validFramePort(m.LocalFramePort) {
+		return fmt.Errorf("machines.localFramePort must be a port between 1024 and 65535")
+	}
+	return m.Wingman.validate()
 }
 
 // ValidateRuntime keeps each runtime's way of handing over skills on its own
@@ -221,7 +293,24 @@ func (m MachineSettings) ValidateRuntime(runtime string) error {
 	if m.SkillsDir != "" {
 		return fmt.Errorf("machines.skillsDir is for the Docker runtime; use machines.skillsConfigMap with Kubernetes")
 	}
+	if m.LocalFramePort != "" {
+		return fmt.Errorf("machines.localFramePort is only for local Docker installations")
+	}
 	return nil
+}
+
+// LocalFrameHost keeps the local frame separate from the console by port.
+// The standalone machine URL and its address inside the runtime stay put.
+func (m MachineSettings) LocalFrameHost(domain string) string {
+	if !strings.HasSuffix(domain, ".localhost") || !validFramePort(m.LocalFramePort) {
+		return ""
+	}
+	return domain + ":" + m.LocalFramePort
+}
+
+func validFramePort(port string) bool {
+	n, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && n >= 1024 && strconv.FormatUint(n, 10) == port
 }
 
 // validObjectName is a Kubernetes object name (a DNS subdomain).
@@ -258,6 +347,10 @@ func (m MachineSettings) Env() map[string]string {
 		"DONKEY_MACHINE_IDLE":             m.Idle,
 		"DONKEY_MACHINE_SKILLS_CONFIGMAP": m.SkillsConfigMap,
 		"DONKEY_MACHINE_SKILLS_DIR":       m.SkillsDir,
+		"DONKEY_MACHINE_WINGMAN_VOICE":    m.Wingman.Voice,
+		"DONKEY_MACHINE_WINGMAN_BROWSER":  m.Wingman.Browser,
+		"DONKEY_MACHINE_WINGMAN_RELAY":    m.Wingman.Relay,
+		"DONKEY_MACHINE_LOCAL_FRAME_PORT": m.LocalFramePort,
 	}
 }
 
@@ -273,6 +366,12 @@ func MachineSettingsFromEnv(get func(string) string) MachineSettings {
 		Idle:            get("DONKEY_MACHINE_IDLE"),
 		SkillsConfigMap: get("DONKEY_MACHINE_SKILLS_CONFIGMAP"),
 		SkillsDir:       get("DONKEY_MACHINE_SKILLS_DIR"),
+		LocalFramePort:  get("DONKEY_MACHINE_LOCAL_FRAME_PORT"),
+		Wingman: WingmanSettings{
+			Voice:   get("DONKEY_MACHINE_WINGMAN_VOICE"),
+			Browser: get("DONKEY_MACHINE_WINGMAN_BROWSER"),
+			Relay:   get("DONKEY_MACHINE_WINGMAN_RELAY"),
+		},
 	}
 }
 

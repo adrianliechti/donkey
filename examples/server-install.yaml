@@ -63,6 +63,10 @@ ai:
 #                            # open lets machines reach the network (a Git host)
 #   idle: 60m                # unused this long, a machine stops and keeps its
 #                            # disk; never leaves stopping to its owner
+#   wingman:
+#     browser: "on"          # on (default), view for the owner alone, or off
+#     voice: "off"           # dictation and voice chat default to on
+#     relay: "off"           # other devices are off by default
 #   skillsConfigMap: company-skills  # skills for every machine's agent: a
 #                            # ConfigMap in the control-plane namespace, one
 #                            # <skill>.md key per skill

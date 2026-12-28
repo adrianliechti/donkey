@@ -1373,6 +1373,41 @@ machines:
 or pass `--machine-image` to `donkey server install`. Without an image the
 feature is off: the console shows no way to it and the API answers 404.
 
+**Wingman workspace.** The agent has a shell to build, test and deploy.
+You can also open your own terminal. Set the other features in the install
+file and restart a machine to apply changes. Its disk stays in place.
+
+```yaml
+machines:
+  image: ghcr.io/example/donkey-machine:1.0.0
+  wingman:
+    browser: "on"
+    voice: "off"
+    relay: "off"
+```
+
+| Setting | Default | What it controls |
+| --- | --- | --- |
+| `browser` | `on` | `on` allows the agent to use the browser tab. With `view`, only you can use it. `off` removes the tab and its shortcut. |
+| `voice` | `on` | Dictation and voice chat need compatible models and microphone permission. `off` removes both controls. |
+| `relay` | `off` | `on` allows Wingman to use other devices you configure. Donkey supplies no device keys and joins no devices. |
+
+These settings leave the machine's network restrictions in place. A
+restricted machine can use the browser for a local preview and cannot
+reach an external website or relay. Use the current machine image for all
+three switches. Wingman v0.25.3 can disable voice and agent access to the
+browser, but it still shows the browser tab.
+
+**Safari on local Docker.** If Wingman opens in its own tab but stays
+blank inside the console, set `machines.localFramePort: 8443` and reinstall
+the local platform. With the console at `https://apps.localhost`, the
+gateway then serves the embedded workspace at `https://apps.localhost:8443`.
+Safari can send the sign-in cookie there while the two pages remain on
+separate origins. The extra port binds to `127.0.0.1` only. The standalone
+address stays `https://machine.apps.localhost`. Use a free port above 1023
+and trust the local HTTPS certificate for both names. Omit this setting on
+public domains and Kubernetes.
+
 **Skills of your own.** An installation can hand every machine's agent
 skills beside the donkey skill — how your company deploys, which internal
 services exist, a donkey skill of its own:
@@ -1408,9 +1443,15 @@ owner made under the same name is left as it is, and a skill the owner keeps
 in `~/.wingman/skills` comes before all of them. The links are made by
 `donkey machine serve`, so an image of your own needs the CLI of this
 release.
-`task machine-image` builds the image from
-[hack/Dockerfile.machine](hack/Dockerfile.machine) (`task publish:machine`
-pushes it for both architectures).
+
+**Building the machine.** `task machine-image` builds
+`donkey/donkey-machine:dev` with the Wingman revision pinned in
+[hack/Dockerfile.machine](hack/Dockerfile.machine). `task publish:machine`
+uses the same pin for both architectures. To try another revision locally,
+choose a published module with `WINGMAN_VERSION` or build a checkout with
+`task machine-image WINGMAN_DIR=../wingman-agent`. The checkout supplies
+its compiled UI from `server/static`. If you changed the UI source, run
+`npm run build` in Wingman's `server/ui` first.
 
 **An image of your own.** Add toolchains by building on that Dockerfile. The
 contract is small: the entry point is `donkey machine serve`, which listens on

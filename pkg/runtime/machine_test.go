@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/adrianliechti/donkey/internal/config"
 )
 
 func machineSpec() MachineSpec {
@@ -75,6 +77,34 @@ func TestMachineEnvModel(t *testing.T) {
 	env := MachineEnv(machineSpec(), "http://api", "http://ai/v1", "")
 	if env["OPENAI_BASE_URL"] != "http://ai/v1" || env[MachineAIKey] != "dkm_x" || env["WINGMAN_MODEL"] != "model-1" {
 		t.Errorf("env = %v", env)
+	}
+}
+
+func TestMachineWingmanFeatures(t *testing.T) {
+	for _, tt := range []struct {
+		voice, browser, relay  string
+		wantBrowser, wantRelay string
+	}{
+		{"", "", "", "on", "off"},
+		{"off", "view", "off", "view", "off"},
+		{"off", "off", "", "off", "off"},
+		{"on", "on", "on", "on", "on"},
+	} {
+		spec := machineSpec()
+		spec.Settings.Wingman = config.WingmanSettings{Voice: tt.voice, Browser: tt.browser, Relay: tt.relay}
+		env := MachineEnv(spec, "http://api", "", "")
+		if env["WINGMAN_VOICE"] != tt.voice || env["WINGMAN_BROWSER"] != tt.wantBrowser || env["WINGMAN_RELAY"] != tt.wantRelay {
+			t.Errorf("%+v: got %v", tt, env)
+		}
+		if (env["WINGMAN_DISABLE_VOICE"] == "1") != (tt.voice == "off") ||
+			(env["WINGMAN_DISABLE_WEBFETCH"] == "1") != (tt.browser == "off" || tt.browser == "view") {
+			t.Errorf("older image with %+v: got %v", tt, env)
+		}
+		for _, name := range []string{"WINGMAN_SHELL", "WINGMAN_DISABLE_SHELL", "WINGMAN_DEVICE_KEY"} {
+			if _, ok := env[name]; ok {
+				t.Errorf("unexpected machine setting %s", name)
+			}
+		}
 	}
 }
 

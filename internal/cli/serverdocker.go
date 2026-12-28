@@ -47,6 +47,7 @@ const (
 	// can pull what the build engine pushed — localhost registries are
 	// insecure-allowed by default, no daemon configuration needed.
 	dockerRegistryHostPort = "5000"
+	dockerBundledRegistry  = dockerRegistryName + ":5000/donkey"
 	dockerRegistryCAPath   = "/tmp/donkey-registry-ca.crt"
 	dockerRegistryAuthPath = "/etc/donkey/registry-auth"
 
@@ -110,7 +111,7 @@ func dockerInstallAction(ctx context.Context, u *ui.UI, settings *config.Install
 	// to point at (though an explicit registry.url still wins).
 	bundledRegistry := settings.Registry.URL == ""
 	if bundledRegistry {
-		settings.Registry.URL = dockerRegistryName + ":5000/donkey"
+		settings.Registry.URL = dockerBundledRegistry
 		settings.Registry.Insecure = true
 	}
 	if err := validateDockerSettings(settings); err != nil {
@@ -488,6 +489,11 @@ func dockerInstallAction(ctx context.Context, u *ui.UI, settings *config.Install
 		"DONKEY_TELEMETRY_KEY":           telemetryKey,
 		"DONKEY_TELEMETRY_OTLP_ENDPOINT": "http://" + dockerTelemetryName + ":4318",
 	}
+	gatewayPorts := map[string]string{"80": "8090", "443": "8443"}
+	if port := settings.Machines.LocalFramePort; port != "" {
+		gatewayEnv["DONKEY_MACHINE_LOCAL_FRAME_PORT"] = port
+		gatewayPorts["127.0.0.1:"+port] = "8443"
+	}
 	if err := replaceInfraContainer(ctx, cli, infraContainer{
 		Name:         dockerGatewayName,
 		Image:        settings.Image,
@@ -499,7 +505,7 @@ func dockerInstallAction(ctx context.Context, u *ui.UI, settings *config.Install
 			// the gateway reads routes and keeps its certificates there.
 			{Type: mount.TypeVolume, Source: dockerDataVolume, Target: dockerDataDir},
 		},
-		Ports:      map[string]string{"80": "8090", "443": "8443"},
+		Ports:      gatewayPorts,
 		PullAlways: true,
 	}); err != nil {
 		return err
@@ -661,6 +667,14 @@ func validateDockerSettings(settings *config.InstallFile) error {
 	}
 	if err := settings.Machines.ValidateRuntime("docker"); err != nil {
 		return err
+	}
+	if port := settings.Machines.LocalFramePort; port != "" {
+		if settings.Machines.LocalFrameHost(settings.Domain) == "" || settings.ServerHost != "" && settings.ServerHost != settings.Domain {
+			return fmt.Errorf("machines.localFramePort requires a console on its base *.localhost domain")
+		}
+		if port == "8088" || port == dockerRegistryHostPort && settings.Registry.URL == dockerBundledRegistry {
+			return fmt.Errorf("machines.localFramePort %s is already used by the installation", port)
+		}
 	}
 	return config.ValidateRegistryImage(settings.RegistryImage)
 }

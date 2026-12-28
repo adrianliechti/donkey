@@ -308,12 +308,35 @@ func TestKubernetesCertManagerAndExternalDNSRenderDirectGateway(t *testing.T) {
 	}
 }
 
+func TestDockerLocalFrameRequiresSeparateLoopbackPort(t *testing.T) {
+	for _, tt := range []struct{ domain, console, port string }{
+		{"example.com", "", "8443"},
+		{"apps.localhost", "other.apps.localhost", "8443"},
+		{"apps.localhost", "", "8088"},
+		{"apps.localhost", "", "5000"},
+	} {
+		_, err := renderDockerBundle(&config.InstallFile{
+			Runtime: "docker", Domain: tt.domain, ServerHost: tt.console, Image: "server:test",
+			TLS:      config.InstallTLS{Mode: "ca"},
+			Auth:     config.InstallAuth{Issuer: "https://id.example.com"},
+			Machines: config.MachineSettings{Image: "machine:test", LocalFramePort: tt.port},
+		})
+		if err == nil || !strings.Contains(err.Error(), "machines.localFramePort") {
+			t.Errorf("render with %+v returned %v", tt, err)
+		}
+	}
+}
+
 func TestDockerRenderMatchesRuntimeTopologyWithoutSecrets(t *testing.T) {
 	settings := &config.InstallFile{
 		Runtime: "docker",
 		Image:   "ghcr.io/example/donkey-server:test",
 		Domain:  "apps.localhost",
 		TLS:     config.InstallTLS{Mode: "ca"},
+		Machines: config.MachineSettings{
+			Image: "machine:1", LocalFramePort: "8443",
+			Wingman: config.WingmanSettings{Voice: "off", Browser: "view", Relay: "off"},
+		},
 		Auth: config.InstallAuth{
 			Issuer: "https://id.example.com", ClientID: "donkey", ClientSecret: "docker-oidc-secret-must-not-render",
 		},
@@ -360,6 +383,17 @@ func TestDockerRenderMatchesRuntimeTopologyWithoutSecrets(t *testing.T) {
 	}
 	if strings.Contains(compose, "EXA_API_KEY") || strings.Contains(compose, settings.Exa.BaseURL) {
 		t.Fatal("rendered the retired Exa upstream")
+	}
+	gateway := typed.Services["gateway"]
+	if !slices.Equal(gateway.Ports, []string{"80:8090", "443:8443", "127.0.0.1:8443:8443"}) ||
+		gateway.Environment["DONKEY_MACHINE_LOCAL_FRAME_PORT"] != "8443" {
+		t.Fatalf("incorrect local machine route on gateway ports %v", gateway.Ports)
+	}
+	for _, service := range []string{"server", "orchestrator"} {
+		env := typed.Services[service].Environment
+		if got := config.MachineSettingsFromEnv(func(key string) string { return env[key] }); got != settings.Machines {
+			t.Errorf("%s machine settings = %+v, want %+v", service, got, settings.Machines)
+		}
 	}
 	// Every compose service must carry exactly the role the direct
 	// installer (and the bundle's own preflight) expects for its container —

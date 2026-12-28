@@ -56,6 +56,9 @@ type Config struct {
 	// ServerHost is the console's hostname — always entitled to a
 	// certificate, whatever the routing table says.
 	ServerHost string
+	// LocalFrameHost is the optional host:port reserved for embedding a
+	// machine on .localhost, where WebKit treats subdomains as cross-site.
+	LocalFrameHost string
 
 	OIDCIssuer       string
 	OIDCClientID     string
@@ -100,6 +103,12 @@ func FromEnv() (*Config, error) {
 		OIDCScope:         os.Getenv("DONKEY_OIDC_SCOPE"),
 		Domain:            os.Getenv("DONKEY_DOMAIN"),
 		TelemetryEndpoint: os.Getenv("DONKEY_TELEMETRY_OTLP_ENDPOINT"),
+	}
+	if port := os.Getenv("DONKEY_MACHINE_LOCAL_FRAME_PORT"); port != "" {
+		c.LocalFrameHost = (config.MachineSettings{LocalFramePort: port}).LocalFrameHost(c.Domain)
+		if c.LocalFrameHost == "" || c.ServerHost != "" && c.ServerHost != c.Domain {
+			return nil, fmt.Errorf("DONKEY_MACHINE_LOCAL_FRAME_PORT needs a valid port and a console on its base *.localhost domain")
+		}
 	}
 	switch c.TLSMode {
 	case "acme", "ca", "cert-manager":
